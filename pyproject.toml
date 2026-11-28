@@ -19,7 +19,9 @@ dependencies = [
 
 [project.scripts]
 sysmic-rl = "sysmic_rl:main"
-sysmic-rl-check-mjcf = "sysmic_rl.check_mjcf:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["uv_build>=0.13.7,<0.14.0"]

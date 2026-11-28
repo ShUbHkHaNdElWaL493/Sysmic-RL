@@ -22,20 +22,24 @@ class ObjectSpec:
     height: float
     radius: float        # largest radius of the body around its axis (handle excluded)
     extent: float        # largest horizontal distance from the axis (handle included)
-    grasp_style: str     # "rim" (pinch the rim wall) | "stem" (close on the stem) | "handle" (close on the handle's outer bar)
-    grasp_r: float       # horizontal distance axis -> grasp point (rim wall / handle bar; 0 for a stem on the axis)
+    grasp_style: str     # "rim" (pinch the rim wall) | "bar" (close across a round bar lying along the object's x axis,
+                         # e.g. a cutlery handle; not in the default set)
+    grasp_r: float       # horizontal distance axis -> grasp point (rim wall; bar: along the object's +x)
     grasp_z: float       # height of the grasp point above the base
     wall_slope: float    # "rim": wall angle from horizontal at the grasp point (the jaws close across the wall)
-    footprint_y: float   # half-width along the shelf (y) when spawned
-    grip_half: float     # half the thickness of the gripped part along the closing direction (wall / stem / bar)
+    footprint_y: float   # half-width along the shelf (y) when spawned (bar: of the slot it is turned in)
+    grip_half: float     # half the thickness of the gripped part along the closing direction (wall / bar)
+    grasp_offset: tuple = (0.0, 0.0)   # per-object correction of the grasp point in the tool frame, m: (along the
+                                       # tool axis = deeper into the jaw, along the closing axis); see env.grasp_plan
 
 
 # Must match the geometry in mjcf/sysmic_v2_scene.xml (see the comment above each utensil body there).
 OBJECT_SPECS = {
     #                         height  radius extent  style     grasp_r grasp_z slope  footprint_y grip_half
-    "plate": ObjectSpec("plate", 0.0220, 0.0560, 0.0560, "rim", 0.0516, 0.0180, 0.960, 0.0560, 0.00135),
-    "bowl": ObjectSpec("bowl", 0.0450, 0.0585, 0.0585, "rim", 0.0527, 0.0390, 0.960, 0.0585, 0.00135),
-    "glass": ObjectSpec("glass", 0.1260, 0.0315, 0.0315, "stem", 0.0000, 0.0315, 0.000, 0.0315, 0.00405),
+    "plate": ObjectSpec("plate", 0.0220, 0.0560, 0.0560, "rim", 0.0516, 0.0180, 0.960, 0.0560, 0.00135, (-0.0060, 0.0000)),
+    "bowl": ObjectSpec("bowl", 0.0450, 0.0450, 0.0450, "rim", 0.0437, 0.0390, 1.571, 0.0450, 0.00135),
+    "tumbler": ObjectSpec("tumbler", 0.0950, 0.0330, 0.0330, "rim", 0.0315, 0.0890, 1.529, 0.0330, 0.00125, (0.0030, 0.0000)),
+    "ramekin": ObjectSpec("ramekin", 0.0400, 0.0340, 0.0340, "rim", 0.0318, 0.0340, 1.496, 0.0340, 0.00175),
 }
 
 
@@ -54,7 +58,7 @@ class ArmSpec:
     tool_axis: tuple       # approach axis in finger_body frame (along the fingers, = wrist roll axis)
     close_axis: tuple      # direction the jaw moves when closing, in finger_body frame (perpendicular to tool_axis)
     face_normal: tuple     # normal of the fixed finger's inner face (pointing into the finger), finger_body frame: the face
-                           # is tilted ~29 deg to tool_axis, so a FLAT part (dish wall, handle) must be aligned with this
+                           # is tilted ~29 deg to tool_axis, so a FLAT part (steep wall) must be aligned with this
     face_dist: float       # distance from grasp_offset to that face along face_normal
 
 
@@ -84,7 +88,12 @@ ARMS = {"left": LEFT_ARM, "right": RIGHT_ARM}
 @dataclass
 class SceneConfig:
     scene_xml: str = SCENE_XML
-    objects: tuple = ("plate", "glass", "bowl")   # all must exist in the scene XML as obj_<name>
+    objects: tuple = ("plate", "bowl", "tumbler", "ramekin")   # all must exist in the scene XML as obj_<name>
+    # N*m on the 5 arm joints of each arm (pan .. wrist_roll); sysmic_v2.xml clamps them at +-3 (actuatorfrcrange),
+    # which cannot hold an outstretched arm with a utensil. Applied in the env at load; None = keep the MJCF value.
+    arm_torque_limit: float | None = 11.0
+    gripper_torque_limit: float | None = 6.0    # N*m on the two gripper joints (sysmic_v2.xml: +-3); None = keep;
+                                                # the two-hand plate pinch slips at 3
     # --- source: the active utensil + a random number of the others start on the shelf riser (site in the scene XML),
     #     in a shuffled row along y; the rest are parked off-scene for that episode
     n_others: tuple = (0, 2)           # how many of the other utensils are on the shelf (uniform, inclusive)
@@ -128,14 +137,17 @@ class TaskConfig:
     gripper_close_q: float = 1.75
     arm_home: tuple = (0.0, 0.0, 0.0, 0.0, 0.0, -0.1)
     home_noise: float = 0.05
-    lift_home_range: tuple = (0.08, 0.30)   # the hands at home must clear the top of the glass on the shelf
+    lift_home_range: tuple = (0.08, 0.30)   # the hands at home must clear the top of the tumbler on the shelf
     # --- grasp geometry (shared by env reward/reachability and the expert; points come from OBJECT_SPECS)
-    # tool axis pitch down from horizontal per grasp style (the heading follows the arm, except for a handle)
-    rim_pitch: float = 0.9
-    stem_pitch: float = 0.6
-    handle_pitch: float = 0.9
+    # tool axis pitch down from horizontal per grasp style (the heading follows the arm)
+    rim_pitch: float = 1.0            # sloped rims (plate); 0.9 is unreachable for ~40% of shelf spots at riser 0.725
+    reach_pitch: tuple = (0.24, 0.95, 0.40, 0.25)   # bars + steep rims: (dist, pitch) near -> far, linear in between;
+                                      # dist = horizontal distance of the object from the active arms' pan joints
+    rim_side_slope: float = 1.2       # rad: rim walls steeper than this are pinched on the side where the wall runs along
+                                      # the arm's heading (a near-vertical wall facing the arm would need the tool vertical)
+    bar_yaw_jitter: float = 0.1       # rad: a bar object (cutlery) is spawned along the grasping arm's heading +- this
     # --- bimanual: these objects are ALWAYS carried with both arms, every other object with one ("rim" style only)
-    bimanual_objects: tuple = ("plate", "bowl")
+    bimanual_objects: tuple = ("plate",)
     bimanual_y_max: float = 0.10       # |y| limit of the object so both arms can reach it
     bimanual_rim_angle: float = 0.8    # rad: where each hand grips the rim, measured from the robot-facing point
                                        # (pi/2 = left/right sides; smaller = closer to the robot, more reach)

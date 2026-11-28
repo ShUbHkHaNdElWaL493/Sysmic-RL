@@ -39,7 +39,7 @@ class PlannerConfig:
     approaches: tuple = ("tool", "mix", "up")   # ... along these directions (tried in order)
     n_seeds: int = 40               # reach-cloud samples tried as IK seeds
     rot_weight: float = 0.25        # IK: 1 rad of orientation error ~ 0.25 m of position error
-    soft_weight: float = 0.05       # IK: weight of the preferred pitch when the tool is free (rim / handle)
+    soft_weight: float = 0.05       # IK: weight of the preferred pitch when the tool is free (rim / bar)
     damping: float = 0.02
     ik_iters: int = 200
     ik_pos_tol: float = 0.002
@@ -136,7 +136,7 @@ class MotionPlanner:
                 res = targets[s](t, cl)
                 tp, tt, tc = res[:3]
                 soft = res[3] if len(res) > 3 else None    # preferred tool axis when the tool is otherwise free
-                if tt is None and e.face_aligned():  # flat handle: align the finger's FACE normal, tool free about it
+                if tt is None and e.face_aligned():  # steep wall: align the finger's FACE normal, tool free about it
                     cl = d.xmat[e.finger_bid[s]].reshape(3, 3) @ np.array(e.arms[s].face_normal)
                 mujoco.mj_jac(m, d, jp, jr, p, e.finger_bid[s])
                 if np.isscalar(tc):                  # only the closing axis' tilt (its z component) is prescribed
@@ -218,7 +218,7 @@ class MotionPlanner:
         approach direction: "tool" = back along the tool axis, "up" = straight up, "mix" = in between."""
         e = self.env
         signed = e.close_signed()
-        free_tool = e.spec.grasp_style in ("rim", "handle")
+        free_tool = e.obj_spec.grasp_style in ("rim", "bar")
         shift = e.grip_shift()
         tol = e.cfg.scene.reach_heading_tol
         h0 = {s: heading_frame(v[1])[:, 0] for s, v in e.grasp_plan().items()}     # natural headings
@@ -235,7 +235,7 @@ class MotionPlanner:
                 if not signed and cl @ tc < 0:              # symmetric grasp: close the other way (finger on the other side)
                     p, tc = p + 2 * shift * tc, -tc
                 soft = None
-                if free_tool:                               # rim / handle: only the closing axis (= surface normal) is fixed
+                if free_tool:                               # rim / bar: only the closing axis is fixed
                     tt, soft = None, tt                     # ... and the planned pitch is preferred
                 d = t if tt is None else tt
                 away = {"tool": -d, "up": UP, "mix": (UP - d) / np.linalg.norm(UP - d)}[approach]
@@ -284,7 +284,7 @@ class MotionPlanner:
                     + 0.05 * np.abs(lifts - q_now[0]))
 
         def rolls(s, i):
-            """Sample i's joints with the jaws turned right. A sign-free grasp (stem, handle) can close either way:
+            """Sample i's joints with the jaws turned right. A sign-free grasp (bar) can close either way:
             both half-turns are returned, nearest to the current roll first (the wrist housing is not symmetric)."""
             q5 = e._roll_to(s, i, goals[s])
             k = e.sl[s].start + 4
@@ -438,24 +438,29 @@ class MotionPlanner:
         #    reach-cloud seeds), then the straight object path between the two: every step is IK-solved starting
         #    from the joint-space interpolation of the two ends (robust near the edge of the reach)
         a, b = np.array([o0[0], o0[1], z_carry]), np.array([goal[0], goal[1], z_carry])
-        q_g, ep = None, np.inf
-        for sd in [q_up] + self._carry_seeds(q_up, targets(b)):
-            qg, ok, ep, _ = self.ik(sd, targets(b), iters=150)
-            if ep <= c.carry_goal_tol and not self.collides(qg):
-                q_g = qg
-                break
-        if q_g is None:
-            return self._fail(f"above goal: ik {ep:.3f} {self.hit}")
         n = max(1, int(np.ceil(np.linalg.norm(b - a) / c.cart_step)))
-        for k in range(1, n):
-            f = k / n
-            q, ok, ep, _ = self.ik(q_up + (q_g - q_up) * f, targets(a + (b - a) * f), iters=40)
-            if ep > c.carry_path_tol:
-                return self._fail(f"across: ik {ep:.3f} at {k}/{n}")
-            if self.collides(q):
-                return self._fail(f"across: collision {self.hit} at {k}/{n}")
-            path.append(q.copy())
-        path.append(q_g.copy())
+        across, n_goal, ep = None, 0, np.inf
+        for sd in [q_up] + self._carry_seeds(q_up, targets(b)):      # each collision-free pose above the goal in turn,
+            q_g, ok, ep, _ = self.ik(sd, targets(b), iters=150)       # until the path across to it is clear too
+            if ep > c.carry_goal_tol or self.collides(q_g):
+                continue
+            n_goal += 1
+            across = []
+            for k in range(1, n):
+                f = k / n
+                q, ok, ep, _ = self.ik(q_up + (q_g - q_up) * f, targets(a + (b - a) * f), iters=40)
+                if ep > c.carry_path_tol or self.collides(q):
+                    self.why = f"across: {'ik %.3f' % ep if ep > c.carry_path_tol else self.hit} at {k}/{n}"
+                    across = None
+                    break
+                across.append(q.copy())
+            if across is not None:
+                break
+        if not n_goal:
+            return self._fail(f"above goal: ik {ep:.3f} {self.hit}")
+        if across is None:
+            return self._fail(self.why)
+        path += across + [q_g.copy()]
         q = q_g
         self._smooth(path, n_up)
         n_across = len(path) - n_up
@@ -485,7 +490,7 @@ class MotionPlanner:
 
     def plan_retreat(self, q_now):
         """Back the open hand(s) off horizontally (along -heading: moving back along the tilted tool would lift the
-        fingers into e.g. the glass bowl above the stem), then up with the lift. Returns waypoints."""
+        fingers into e.g. a dish wall), then up with the lift. Returns waypoints."""
         c, e = self.cfg, self.env
         self.sync()
         self.carry = None

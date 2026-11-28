@@ -1,347 +1,210 @@
 # Sysmic RL
 
-This is the "start here" document. It explains the big picture, the vocabulary of RL (written for a first-time
-RL user, with every term mapped to a place in the code), how the three packages fit together, and the exact
-workflow from "fresh checkout" to "trained policy".
+Pick-and-place for the simulated two-armed Sysmic robot: the RL vocabulary mapped to the code, how the three packages fit together,
+and the workflow from a fresh checkout to a trained policy.
 
-Detailed per-package references:
-
-| Package | Doc | One-line purpose |
+| Package | Doc | Purpose |
 |---|---|---|
-| `sysmic_rl.env` | [env/README.md](src/sysmic_rl/env/README.md) | The *world*: scene, objects, the Gym environment, reward |
+| `sysmic_rl.env` | [env/README.md](src/sysmic_rl/env/README.md) | The *world*: scene, utensils, the Gym environment, reward |
 | `sysmic_rl.imitation` | [imitation/README.md](src/sysmic_rl/imitation/README.md) | The *teacher*: scripted expert, demo recording, behaviour cloning, DAgger |
-| `sysmic_rl.training` | [training/README.md](src/sysmic_rl/training/README.md) | The *learner*: SAC setup, fine-tuning from demos, evaluation |
+| `sysmic_rl.training` | [training/README.md](src/sysmic_rl/training/README.md) | The *learner*: SAC fine-tuning from demos, evaluation |
 
 ---
 
-## 1. The problem in plain language
+## 1. The problem
 
-We have a simulated two-armed robot on a lift. We want a **policy** (a neural network) that, given what the robot
-can sense, outputs joint commands that pick up a plate / glass / bowl and put it at a goal spot on a table.
+A simulated two-armed robot on a lift must pick up a plate, bowl, tumbler or ramekin from a shelf and place it at a goal on a table.
+We want a **policy** (a neural network) that does this from what the robot senses.
 
-Learning that from scratch by trial and error (reinforcement learning, RL) is slow because the robot must
-accidentally stumble into a successful grasp before it learns anything. So we do two things:
-
-1. Write a **scripted expert** that can already do the task (it cheats: it reads the simulator's exact state).
-2. Let the neural network **copy the expert** first (imitation learning), then **improve beyond it by trial and error** (RL fine-tuning).
+RL from scratch is slow: the robot must stumble into a successful grasp before it learns anything. So:
+1. a **scripted expert** does the task already (it cheats: it reads the simulator's exact state);
+2. the network **copies the expert** (imitation learning), then **improves by trial and error** (RL fine-tuning).
 
 ```
  scripted expert ──demos──► behaviour cloning ──initial policy──► RL fine-tuning ──► final policy
-   (cheats, slow to tune)     (supervised learning)                 (SAC, trial & error)
 ```
-
----
 
 ## 2. RL vocabulary, mapped to this code
 
-| Term | Meaning | Where it lives here |
+| Term | Meaning | Where |
 |---|---|---|
-| **Environment** | The simulated world. You give it an action, it returns what happened. | `env/env.py` → `SysmicBotEnv` |
-| **Observation** (`obs`) | The vector of numbers the policy sees (joint angles, object pose, goal, contacts, …). 101 numbers with 3 utensils. | `_obs_parts()` in the env; layout in `env.obs_layout` |
-| **Action** | The vector the policy outputs: 13 numbers in [-1, 1] (lift + 2 arms × 6 joints). Each is "move this joint target a bit". | `step()` in the env |
-| **Reward** | A number after every step saying how well things are going. RL maximises the *sum* of rewards. | `_reward_and_flags()`; weights in `RewardConfig` |
-| **Step / Episode** | One policy decision (20 ms of sim) / one attempt at the task (≤ 400 steps). | `step()` / `reset()` |
-| **Terminated / Truncated** | Episode ended because it *succeeded or failed* / because it *ran out of time*. SAC treats them differently. | return values of `step()` |
-| **Policy** (actor) | The network obs → action. This is what we are training. | SB3 SAC `model.actor` |
-| **Critic** (Q-function) | A second network that estimates "how much total reward will I get if I take this action here?". Used only during training. | SB3 SAC `model.critic` |
-| **Replay buffer** | Memory of past `(obs, action, reward, next_obs, done)` transitions that SAC re-learns from. | `model.replay_buffer`; pre-filled in `training/train_sac.py` |
-| **Off-policy (SAC)** | Can learn from old data and from demos, not just from the current policy's own experience. Why we can inject demos. | SB3 `SAC` |
-| **Entropy / exploration** | SAC deliberately keeps its actions a bit random so it keeps exploring. `ent_coef` controls how much. | `ent_coef="auto_0.01"` in `training/common.py` |
-| **Dense vs sparse reward** | Dense = small hints every step (we use this); sparse = only reward on success (hard to learn). | `RewardConfig` |
-| **Behaviour cloning (BC)** | Plain supervised learning: make the policy output what the expert output in the same state. | `imitation/bc.py` |
-| **Distribution shift / DAgger** | A cloned policy drifts into states the expert never showed. DAgger fixes this by letting the policy drive and asking the expert "what would you do here?". | `imitation/collect.py --policy` |
-| **Domain randomisation** | Randomising friction, mass, positions so the policy doesn't overfit one setup. | `TaskConfig.randomize_physics`, `reset()` |
-| **Seed** | Number making randomness reproducible. | `env.reset(seed=...)` |
-
-**The one-sentence mental model:** the environment is a function `(state, action) → (next obs, reward, done)`;
-the training code just calls it millions of times and nudges the network toward actions that lead to more reward.
-
----
+| **Environment** | the simulated world: action in, what happened out | `env/env.py` → `SysmicBotEnv` |
+| **Observation** | the numbers the policy sees (joints, object pose, goal, contacts, …): 106 with 4 utensils | `_obs_parts()`, `env.obs_layout` |
+| **Action** | 13 numbers in [−1, 1] (lift + 2 arms × 6 joints), each nudging a joint target | `step()` |
+| **Reward** | a number per step; RL maximises the sum | `_reward_and_flags()`, `RewardConfig` |
+| **Step / episode** | one decision (20 ms) / one attempt (≤ 700 steps) | `step()` / `reset()` |
+| **Terminated / truncated** | ended by success or failure / by the time limit | `step()` return values |
+| **Policy (actor) / critic** | network obs → action / network estimating future reward (training only) | SB3 SAC `model.actor` / `model.critic` |
+| **Replay buffer, off-policy** | SAC learns from stored transitions, including demos | `training/train_sac.py` |
+| **Entropy** | SAC keeps actions slightly random to explore | `ent_coef` in `training/common.py` |
+| **Behaviour cloning / DAgger** | supervised copy of the expert / the policy drives, the expert labels | `imitation/bc.py` / `collect.py --policy` |
+| **Domain randomisation** | random friction, mass and poses against overfitting | `TaskConfig.randomize_physics`, `reset()` |
 
 ## 3. Package map
 
 ```
 src/sysmic_rl/
-├── env/                  THE WORLD (no learning code, no torch)
-│   ├── config.py         every tunable number (dataclasses) + utensil dimensions (OBJECT_SPECS)
-│   ├── env.py            the Gymnasium environment (the heart)
+├── env/                     THE WORLD (no learning code, no torch)
+│   ├── config.py            every tunable number (dataclasses) + OBJECT_SPECS
+│   ├── env.py               the Gymnasium environment
 │   └── object_generator.py  generates the utensils (meshes, collision geoms, OBJECT_SPECS)
-│
-├── imitation/            THE TEACHER
-│   ├── expert.py         scripted privileged expert (IK + state machine)
-│   ├── dataset.py        HDF5 read/write of demonstrations
-│   ├── collect.py        run expert (optionally mixed with a policy = DAgger) → demos file
-│   └── bc.py             supervised pre-training of the SAC actor
-│
-└── training/             THE LEARNER (needs stable-baselines3 / torch)
-    ├── common.py         env factory + SAC constructor
-    ├── train_sac.py      demo-seeded SAC fine-tuning
-    └── evaluate.py       success-rate measurement for any policy
+├── imitation/               THE TEACHER
+│   ├── planner.py, expert.py  scripted privileged expert (motion planning + tracking)
+│   ├── dataset.py           HDF5 demonstrations
+│   ├── collect.py           expert (or DAgger) rollouts → demos
+│   └── bc.py                supervised pre-training of the SAC actor
+└── training/                THE LEARNER (stable-baselines3 / torch)
+    ├── common.py            env factory + SAC constructor
+    ├── train_sac.py         demo-seeded SAC fine-tuning
+    └── evaluate.py          success rate of any policy (or the expert)
 
-tests/                    pytest suite on the real scene (also re-derives the gripper calibration)
-mjcf/sysmic_v2.xml        the robot (meshes in mjcf/meshes/) — never edited by the code
-mjcf/sysmic_v2_scene.xml  the scene: <include>s the robot + shelf riser + table + goal marker + 3 utensils (poses randomised at reset)
-mjcf/meshes/utensils/     visual meshes of the utensils
+tests/test_mjcf.py           MJCF checks (robot + scene XML); also opens a model in the viewer
+tests/test_env.py            env package tests
+tests/test_imitation.py      imitation package tests
+tests/conftest.py            shared fixtures (one env per session)
+mjcf/sysmic_v2.xml           the robot — never edited by the code
+mjcf/sysmic_v2_scene.xml     the scene: the robot + shelf riser + table + goal marker + 4 utensils (generated blocks)
+mjcf/meshes/utensils/        utensil visual meshes (generated)
 ```
 
-### Dependency rules (keep these when you edit)
+Dependencies point one way: `env` ← `imitation` ← `training`. `env` needs only MuJoCo / Gymnasium / NumPy; `bc.py` and `training`
+need torch and SB3. Never import `training` from `env`.
 
-```mermaid
-flowchart LR
-  subgraph env
-    XML[(sysmic_v2_scene.xml)] --> E[env]
-    C[config] --> E
-  end
-  subgraph imitation
-    X[expert] --> CO[collect]
-    D[dataset] --> CO
-    D --> BC[bc]
-  end
-  subgraph training
-    CM[common] --> TS[train_sac]
-    CM --> EV[evaluate]
-  end
-  E --> X
-  E --> CO
-  E --> CM
-  BC --> TS
-  D --> TS
-```
-
-* `env` depends on **nothing else** in the project (only MuJoCo/Gymnasium/NumPy). You can test it without torch.
-* `imitation` depends on `env`. `bc.py` additionally needs torch.
-* `training` depends on both and on stable-baselines3.
-* Never import `training` from `env` — it would make the world depend on the learner.
-
----
-
-## 4. What happens during one environment step
-
-This is the most useful thing to understand if you want to change behaviour.
+## 4. One environment step
 
 ```
-policy output a (13 numbers in [-1,1])
- │ 1. clip to [-1,1], multiply by action_mask      → the inactive arm is forced to 0
- │ 2. EMA smoothing                                → smooth = 0.25*a + 0.75*previous_smooth  (removes jitter)
- │ 3. target = target + smooth * per-joint scale   → "move the position target a little"
- │ 4. clamp target to [qpos ± max_lag] and joint limits (anti-windup: target can't run away from the real joint)
- │ 5. 10 × { interpolate ctrl toward target ; mj_step }    → 10 × 2 ms = 20 ms (50 Hz control)
+policy output a (13 numbers in [-1, 1])
+ │ 1. clip, multiply by action_mask                 → the inactive arm is forced to 0
+ │ 2. EMA smoothing: smooth = 0.25·a + 0.75·smooth   (removes jitter)
+ │ 3. target += smooth · per-joint scale            → "move the position target a little"
+ │ 4. clamp target to qpos ± max_lag and the joint limits (anti-windup)
+ │ 5. 10 × { ctrl → target ; mj_step }               → 20 ms, 50 Hz control
  ▼
- read new state → build observation (101-D) → compute reward terms → check success / failure / timeout
- ▼
- return (obs, reward, terminated, truncated, info)
+ observation (106) → reward terms → success / failure / timeout → (obs, reward, terminated, truncated, info)
 ```
+The robot is **position-controlled** (MuJoCo position actuators chase `ctrl`); the policy never outputs torques.
 
-The robot is **position-controlled**: MuJoCo's position actuators (kp=200) chase `ctrl`. The policy never
-outputs torques — it nudges targets. This is the same scheme as your original `SysmicV2Env`.
+## 5. The scene in brief (details: [env/README.md](src/sysmic_rl/env/README.md))
 
----
+* **Shelf:** a riser in the robot's shelf, top at z = 0.725 (the lowest height where the expert still handles the plate, bowl and
+  tumbler). The active utensil and 0–2 others start on it in a shuffled row; the others are obstacles.
+* **Table:** in front of the robot at a fixed 0.85 m; new x, y and yaw every episode, kept only if the goal is reachable.
+* **Utensils:** plate (Ø 11.2 cm, sloped rim), bowl (Ø 9 cm, vertical wall), tumbler, ramekin — all gripped at the rim. Fork, spoon,
+  spatula and a saucer were tested and dropped (≤ 40 % expert success).
+* **One arm or both:** the plate always with both arms (both hands must grip), the others with the arm on their side.
+* **Torque limits:** `sysmic_v2.xml` limits every joint to ±3 N·m, too weak to hold an outstretched arm; the env raises the arms to
+  11 and the grippers to 6 N·m in the compiled model only (`SceneConfig.arm_torque_limit`, `gripper_torque_limit`).
 
-## 4b. Where things start and end, and one arm vs both arms
+## 6. Workflow, stage by stage
 
-```
- robot (fixed base) ── shelf on the base (static) ← the active utensil + 0-2 others START here, in a shuffled row
-        │                     │
-   left arm ◄──────── active utensil ──────────► right arm
-        │
-        └──── destination TABLE in front: new x/y/yaw (fixed height) every episode, filtered for reach ← the active utensil is PLACED here
-```
-* **Shelf.** The robot's shelf (z = 0.496) is far below the arms, so the scene XML stands a **riser** in it (`shelf_top`, top z = 0.75,
-  10 cm below the table, 13.5 × 45.5 cm), marked by the `shelf` site. Every reset lays the active utensil and a random number (0–2) of the
-  others out along it in shuffled order with random spacing and yaw; the rest are parked off-scene. The others are obstacles (touching them
-  is a collision; their positions and presence flags are in the observation). The scene is compiled once: poses are written into `data.qpos`.
-* **Table.** The top height is constant (`SceneConfig.table_z` = 0.85). Each reset samples a yaw in `table_yaw` and a centre y in
-  `table_y`, and puts the table's nearest edge `table_gap` in front of the shelf (written to `model.body_pos/body_quat`). It rejects
-  poses that touch the robot (with `table_clearance` of margin), samples a goal on the table, and rejects it unless the grasp pose there is **reachable**
-  (a reach cloud built at start-up: 50 000 random arm configurations per arm, collision-free ones kept; ~10 s).
-* **Utensils** (generated by `env/object_generator.py`: smooth meshes + hollow primitive collision): a plate with a flat floor and a
-  conical rim, a frustum bowl, a wine glass with a thin stem. **Grasps:** plate/bowl by the rim (jaw outside, finger inside), the glass by
-  its **stem**. The 5-joint arms fix the tool heading, so a grasp prescribes the tool's pitch (`rim_pitch`/`stem_pitch`) and the closing
-  direction; the gripper geometry is calibrated (`ArmSpec`, verified by a test).
-* **One arm or both.** Objects in `TaskConfig.bimanual_objects` (default plate, bowl) are **always** carried with **both** arms:
-  the hands grip the rim `bimanual_rim_angle` (0.8 rad) either side of the robot-facing point (left hand +y, right hand −y), both
-  must have finger+jaw contact to count as "grasped", and the expert drives both arms with one joint IK so they close, lift and
-  release together. Other objects always use one arm (the side the object is on); `reset(options={"arm": ...})` cannot override this.
+Each stage: command → output → how to know it worked. Later stages hide earlier problems, so don't skip ahead.
 
----
-
-## 5. The workflow, stage by stage
-
-Each stage has **inputs → command → outputs → how to know it worked**. Do not skip ahead: later stages hide
-earlier problems.
-
-```mermaid
-flowchart TD
-  A[0 Install & test] --> B[1 Workspace check]
-  B --> C[2 Watch the expert]
-  C --> D[3 Measure expert success]
-  D -->|<85%| B
-  D --> E[4 Collect demos]
-  E --> F[5 Behaviour cloning]
-  F --> G[6 Evaluate BC]
-  G --> H[7 DAgger rounds]
-  H --> F
-  G --> I[8 RL fine-tune]
-  H --> I
-  I --> J[9 Evaluate / generalisation]
-```
-
-### Stage 0 — install and smoke test
+**0 — install and test**
 ```bash
-uv add stable-baselines3 h5py tensorboard
-uv add --dev pytest
-uv run pytest
+uv add stable-baselines3 h5py tensorboard && uv add --dev pytest
+PYTHONPATH= uv run pytest          # PYTHONPATH= keeps ROS pytest plugins out
 ```
-Runs the environment, expert and demo pipeline on the real scene. **Success:** `22 passed` (≈40 s: every env builds its reach cloud).
-(If pytest fails to load a `launch_testing` plugin, ROS is on your `PYTHONPATH`: run `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 uv run pytest`.)
+**Success:** `46 passed` (~2 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
 
-### Stage 1 — workspace check (already calibrated)
-The default scene is calibrated: gripper geometry and open/close angles (`ArmSpec`, `TaskConfig.gripper_*_q`), riser height, table
-height/ranges and grasp pitches are set in `env/config.py` and the scene XML. Stage 0 already verifies them:
-`test_gripper_calibration_matches_config` re-derives the gripper geometry from the MJCF, and `test_default_workspace_is_reachable`
-checks that every utensil gets a reachable shelf spot and table goal without overlapping anything.
-If you change the riser, the table (`table_z`, `table_*`) or the grasp pitches, re-run
-```bash
-uv run pytest -k "workspace or calibration"
-```
-See [env §Calibration](src/sysmic_rl/env/README.md#calibration). **Success:** both pass; no `reach_fallback` in later stages.
-
-### Stage 2 — look at it
+**1 — look at it**
 ```bash
 uv run python -m sysmic_rl.training.evaluate --expert --episodes 3 --render
 ```
-Opens the MuJoCo viewer. **Check by eye:** is the red goal sphere on the table? Does the gripper end up around
-the object? Does it close on it? If the grasp point is visibly off, check `ArmSpec` against `test_gripper_calibration_matches_config`.
+By eye: goal sphere on the table, gripper closing on the rim, object carried and placed.
 
-### Stage 3 — measure the expert
+**2 — measure the expert**
 ```bash
-uv run python -m sysmic_rl.training.evaluate --expert --episodes 100
+uv run python -m sysmic_rl.training.evaluate --expert --episodes 200
 ```
-**Success:** ≥ 85 % overall, no object below ~60 %. If not, tune `ExpertConfig` or geometry
-([imitation §Tuning the expert](src/sysmic_rl/imitation/README.md#tuning-the-expert)). Everything downstream copies the expert, so
-a 40 %-expert gives a 40 %-ceiling.
+**Success:** ≥ 75 % overall and per object (currently 78 %; see [imitation §Current performance](src/sysmic_rl/imitation/README.md#current-performance)).
+Everything downstream copies the expert, so its success rate is the ceiling.
 
-### Stage 4 — collect demonstrations
+**3 — collect demonstrations**
 ```bash
 uv run python -m sysmic_rl.imitation.collect --episodes 300 --noise 0.1 --out data/demos.h5
 ```
-Output: `data/demos.h5` (only successful episodes are kept). **Success:** ≥ 200 stored episodes, all three objects represented.
+**Success:** ≥ 200 stored (successful) episodes covering all four utensils.
 
-### Stage 5 — behaviour cloning
+**4 — behaviour cloning**
 ```bash
 uv run python -m sysmic_rl.imitation.bc --demos data/demos.h5 --out runs/bc
-```
-Output: `runs/bc/bc_sac.zip` (a full SAC model whose *actor* is trained; critic is still random).
-**Success:** the printed `val_mse` decreases and plateaus (a few ×1e-3 or lower is typical, but it depends on your data).
-
-### Stage 6 — evaluate the clone
-```bash
 uv run python -m sysmic_rl.training.evaluate --model runs/bc/bc_sac.zip --episodes 100
 ```
-**Expectation:** clearly worse than the expert (e.g. 30–60 %). That gap is normal and is what DAgger closes.
+**Success:** `val_mse` decreases and plateaus; the clone works but below the expert (DAgger closes the gap).
 
-### Stage 7 — DAgger (optional but recommended; repeat 2–3×)
+**5 — DAgger (recommended, 2–3 rounds, lower `--beta` each round)**
 ```bash
 uv run python -m sysmic_rl.imitation.collect --episodes 100 --policy runs/bc/bc_sac.zip --beta 0.3 --out data/dagger1.h5
 uv run python -m sysmic_rl.imitation.bc --demos data/demos.h5 data/dagger1.h5 --out runs/bc2
 ```
-`--beta` = probability that the *expert* drives each step (the policy drives the rest). Lower beta in later rounds.
 
-### Stage 8 — RL fine-tuning
+**6 — RL fine-tuning**
 ```bash
-uv run python -m sysmic_rl.training.train_sac --demos data/demos.h5 data/dagger1.h5 \
-    --init runs/bc2/bc_sac.zip --out runs/sac
+uv run python -m sysmic_rl.training.train_sac --demos data/demos.h5 data/dagger1.h5 --init runs/bc2/bc_sac.zip --out runs/sac
 tensorboard --logdir runs
 ```
-Run takes hours. **Success:** `eval/success_rate` in TensorBoard starts near the BC level and climbs; it should
-not crash to zero in the first 50 k steps (if it does, see [training §Troubleshooting](src/sysmic_rl/training/README.md#troubleshooting)).
+Hours. **Success:** `eval/success_rate` starts near the BC level and climbs; if it collapses early see
+[training §Troubleshooting](src/sysmic_rl/training/README.md#troubleshooting).
 
-### Stage 9 — final evaluation
+**7 — final evaluation**
 ```bash
 uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --episodes 200
 ```
-Per-object and per-arm success rates are printed.
 
----
-
-## 6. Files and folders the workflow creates
-
-| Path | Created by | Contents | Safe to delete? |
-|---|---|---|---|
-| `data/*.h5` | `collect.py` | demonstrations | only if you can re-collect |
-| `runs/bc*/bc_sac.zip` | `bc.py` | BC-pretrained SAC model | yes |
-| `runs/sac/` | `train_sac.py` | TensorBoard logs, `sac_*_steps.zip` checkpoints, `best_model.zip`, `evaluations.npz`, `final.zip` | keep `best_model.zip` |
-
----
-
-## 7. "I want to change X — where do I go?"
-
-| I want to… | Edit | Then you must… |
+### Files the workflow creates
+| Path | Created by | Contents |
 |---|---|---|
-| Change where the table may appear / its size | `SceneConfig.table_*` in `config.py` | `uv run pytest -k workspace` + stage 2 |
-| Change where the utensils start / riser height | the `shelf` site + `shelf_top` geom in `mjcf/sysmic_v2_scene.xml` | `uv run pytest -k workspace` |
-| Which objects are carried with both hands / how they are gripped | `TaskConfig.bimanual_objects`, `bimanual_rim_angle`, `*_pitch`; `OBJECT_SPECS` grasp point | re-collect demos |
-| Change gripper angles / home pose | `TaskConfig` | re-run stage 3 onward |
-| Add or edit a utensil (shape, size, mass) | `mjcf/sysmic_v2_scene.xml` (+ visual mesh in `mjcf/meshes/utensils/`) + `OBJECT_SPECS` (+ `SceneConfig.objects`) | **re-collect demos & retrain** (obs size changes if you add an object) |
-| Change what is rewarded | `RewardConfig` / `_reward_and_flags()` | **re-collect demos** (they store old rewards) and restart RL |
-| Change how fast joints move | `TaskConfig.*_action_scale`, `ema_alpha` | re-collect demos & retrain |
-| Add something to the observation | `_obs_parts()` | **everything downstream is invalidated** (dims change) |
-| Make the expert better | `ExpertConfig` / `expert.py` | re-collect demos |
-| Change network size | `net` in `training/common.py:build_sac` | retrain (BC checkpoints won't load into a different size) |
-| Change algorithm hyper-parameters | `training/common.py:build_sac` | restart RL |
-| Make episodes longer | `TaskConfig.max_episode_steps` | re-collect demos |
+| `data/*.h5` | `collect.py` | demonstrations |
+| `runs/bc*/bc_sac.zip` | `bc.py` | BC-pretrained SAC model |
+| `runs/sac/` | `train_sac.py` | TensorBoard logs, checkpoints, `best_model.zip` |
 
-### Compatibility rules (read once, save hours)
+**Compatibility:** demos and models are only valid for the code that made them. Demos store 106-D observations, rewards and actions:
+changing the observation, reward, action scales, utensil set, torque limits or scene means re-collecting. Models have fixed
+input / output sizes: a different observation size or network means retraining.
 
-A saved artefact is only valid for the code it was made with:
+## 7. Testing
 
-* **Demos (`.h5`)** contain observations (101-D), rewards, and actions made under specific settings. Change the
-  observation, the reward, the action scales, the object list, or the physics scene → re-collect.
-* **Model zips** have fixed input/output sizes and network width. Change obs size or `net` → retrain.
-* When in doubt, delete `data/` and `runs/` and redo stages 4–8. Stage 4 takes minutes.
+| Layer | What | How |
+|---|---|---|
+| MJCF | robot + scene XML: well-formed, robot unchanged, matches `ARMS` / `SceneConfig` / the generator, utensils settle | `PYTHONPATH= uv run pytest tests/test_mjcf.py` (8 tests, ~2 s) |
+| Env | Gym API, rendering, torque overrides, gripper calibration, shelf / table / grasp geometry, episode rules | `PYTHONPATH= uv run pytest tests/test_env.py` (25 tests) |
+| Imitation | planner paths, min-jerk tracking, one full successful episode per utensil, dataset / collect / DAgger, BC | `PYTHONPATH= uv run pytest tests/test_imitation.py` (13 tests) |
+| Workspace gate | every utensil gets a reachable shelf spot and goal, no spawn overlaps (part of test_env) | `PYTHONPATH= uv run pytest -k workspace` |
+| Expert benchmark | the acceptance test for env + expert: ≥ 75 % per object | `evaluate --expert --episodes 200` |
+| Learned policies | BC / SAC success | `evaluate --model …` |
 
----
+Details: [env §Testing strategy](src/sysmic_rl/env/README.md#testing-strategy), [imitation §Testing strategy](src/sysmic_rl/imitation/README.md#testing-strategy).
 
 ## 8. Reading the training curves
 
-Run `tensorboard --logdir runs`. The ones that matter:
-
-| Curve | Healthy | Worrying |
+| Curve (`tensorboard --logdir runs`) | Healthy | Worrying |
 |---|---|---|
 | `eval/success_rate` | trending up | flat at 0 after ≥ 300 k steps, or collapses early |
-| `eval/mean_reward` | trending up | up while success stays 0 → the agent exploits a reward term (see below) |
-| `rollout/ep_rew_mean` | trending up (noisy) | — |
+| `eval/mean_reward` | trending up | up while success stays 0 → reward hacking |
 | `train/critic_loss` | bounded | exploding → reward scale too big |
-| `train/ent_coef` | slowly decreasing | stuck high → exploration noise drowning the policy |
+| `train/ent_coef` | slowly decreasing | stuck high → exploration drowns the policy |
 
-**Reward hacking:** if reward rises but success doesn't, print `info["reward_terms"]` during a rollout and see which
-term the agent farms (e.g. hovering near the object collects `reach` forever). Fix by rebalancing `RewardConfig`.
-
----
+**Reward hacking:** if reward rises but success doesn't, print `info["reward_terms"]` during a rollout to see which term is farmed
+(e.g. hovering near the object collects `reach`), then rebalance `RewardConfig`.
 
 ## 9. Common problems
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `ValueError` loading the scene XML | wrong scene path | `--scene-xml …` or `export SYSMIC_SCENE_XML=…` |
-| Expert in `fail` from the start / after `close` | no collision-free grasp / carry plan | print `expert.planner.why`; tune grasp pitches, `table_*`, `PlannerConfig` (see §10) |
-| `RuntimeWarning: No reachable table pose found` | `table_*` ranges don't intersect the arms' reach | widen/shift ranges towards the arms (info key `reach_fallback` marks those episodes) |
-| Plate grasp never closes on both sides | grasp offset / gripper sign / rim position | `uv run pytest -k gripper`; tune `ArmSpec.grasp_offset`, `bimanual_rim_angle` (hands too close → collide) |
-| Expert grasps but object slips | friction / grip force / wrong gripper sign | check `gripper_close_q`; add pad geoms; raise friction |
-| `n_bad_contacts` always > 0 | rest-pose mesh overlap | `env._baseline_pairs` lists them; they're auto-ignored at home pose, otherwise add `<exclude>` to your MJCF |
-| BC val loss fine, rollouts bad | distribution shift | DAgger rounds, more demos with `--noise 0.1`–`0.2` |
-| RL destroys the BC policy at the start | random critic | longer `--warmup`, smaller `ent_init`, lower learning rate |
-| Shape mismatch loading a checkpoint | obs/net changed | retrain (see §7) |
+| `ValueError` loading the scene | wrong scene path | `--scene-xml …` or `export SYSMIC_SCENE_XML=…` |
+| pytest fails importing `yaml` / `launch` | ROS on `PYTHONPATH` | `PYTHONPATH= uv run pytest` |
+| Expert in `fail` | no collision-free grasp / carry plan | print `expert.planner.why` (usually forearm vs lift carriage) |
+| `RuntimeWarning: No reachable table pose` | table ranges outside the arms' reach | adjust `SceneConfig.table_*`; `info["reach_fallback"]` marks those episodes |
+| Plate grasp not detected / slips | gripper force | keep `gripper_torque_limit` ≥ 6 |
+| Arms sag, expert misses targets | MJCF torque limit in use | keep `arm_torque_limit` = 11 (not `None`) |
+| BC loss fine, rollouts bad | distribution shift | DAgger, more demos with `--noise 0.1–0.2` |
+| RL destroys the BC policy early | random critic | longer `train_sac --warmup`; smaller `ent_init` / `lr` in `training/common.py:build_sac` |
+| Shape mismatch loading a checkpoint | observation / network changed | retrain |
 
----
+## 10. Status and limitations
 
-## 10. Scope & limitations (honest status)
-
-* Tested on the real `sysmic_v2_scene.xml`. Gripper geometry is calibrated and every reset finds a reachable layout. The scripted expert
-  plans collision-free, smooth motions (`imitation/planner.py`) but **completes only a fraction of episodes**: the robot model clamps every
-  arm joint to 3 N·m, which cannot hold the (heavy) arm out towards the table. See
-  [imitation/README.md](src/sysmic_rl/imitation/README.md#current-performance-700-step-episodes-20-per-object).
-* The torch/SB3 scripts (`bc.py`, `train_sac.py`, `common.py`) were not executed during development — expect small fixes.
-* State-based observations (perfect object pose). Vision would be a later distillation step.
-* One environment instance per training run (demo pre-fill assumes it).
-* Fixed base — the wheels are not used.
+* The env and the scripted expert are tested on the real scene; the expert succeeds in 78 % of episodes (plate 80 %, bowl 78 %,
+  tumbler 78 %, ramekin 74 %) with the torque overrides. Remaining failures are mostly grasps or carries the planner cannot find.
+* BC pre-training (`pretrain_actor`) is tested; the `bc.py` CLI, `train_sac.py` and `common.py` were not run end to end — expect small fixes.
+* State-based observations (perfect object pose); vision would be a later distillation step.
+* One environment per training run; fixed base (the wheels are not used).

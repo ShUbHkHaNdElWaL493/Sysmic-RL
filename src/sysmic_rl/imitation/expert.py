@@ -2,7 +2,7 @@
 
 It reads the full simulator state and plans with `planner.MotionPlanner` (IK + MuJoCo collision checks on a scratch
 copy of the scene), then follows the planned joint-space waypoints through the env's normal 13-D action interface,
-so its actions are directly usable as labels for the policy. One arm or both (plates/bowls): both arms share the lift
+so its actions are directly usable as labels for the policy. One arm or both (the plate): both arms share the lift
 joint and one plan, so they close, lift, carry and release together.
 
 Motion is smooth (it may carry food): every move follows its waypoints with a minimum-jerk timing law — speed and

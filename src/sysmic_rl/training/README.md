@@ -125,7 +125,7 @@ uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --e
 | Try PPO instead of SAC | build `PPO("MlpPolicy", env, ...)` in a new script. BC pretraining works differently (PPO's actor is a Gaussian, no `tanh`), and the buffer pre-fill/critic warm-up steps don't apply — start by copying `build_sac` and removing those |
 | Train on a GPU | `--device cuda` (small MLPs are often faster on CPU) |
 | More logging | add a `BaseCallback` subclass and pass it in `cbs` in `train_sac.py` |
-| Curriculum (easier task first) | train with a restricted `SysmicBotConfig` (e.g. `scene.objects=("glass",)`, `arm_mode="left"`) — note object list changes obs size |
+| Curriculum (easier task first) | train with a restricted `SysmicBotConfig` (e.g. `scene.objects=("tumbler",)`, `arm_mode="left"`) — note object list changes obs size |
 | Save more checkpoints | change the `CheckpointCallback` frequency |
 | Multi-env speed-up | replace `DummyVecEnv` with `SubprocVecEnv`, and rewrite `prefill_buffer` to add rows of shape `(n_envs, …)` |
 

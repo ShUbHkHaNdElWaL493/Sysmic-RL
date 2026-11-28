@@ -4,7 +4,8 @@
 * The active utensil and a random number of the others START in a row on the shelf riser (the rest are parked
   off-scene); the active one must be moved, the others are obstacles.
 * It must be PLACED on the destination table in front of the robot, re-posed (x, y, yaw; fixed height) every episode.
-* Plates/bowls are always carried with BOTH arms (rim pinch), the glass by its stem and the mug by its handle with ONE.
+* The plate is carried with BOTH arms (rim pinch); the bowl, tumbler and ramekin with ONE (rim pinch, the finger flat
+  on the outside of the wall). "bar" grasps (across a cutlery handle) are supported for generator-built cutlery.
 * Every pose is randomised in place (data.qpos / model.body_pos / model.body_quat); the model is compiled once.
 
 Action layout (13, same as SysmicV2Env): [lift, left(5 joints + gripper), right(5 + gripper)].
@@ -39,7 +40,7 @@ class SysmicBotEnv(gym.Env):
     def __init__(self, cfg: SysmicBotConfig | None = None, render_mode=None):
         super().__init__()
         self.cfg = cfg or SysmicBotConfig()
-        sc, tc = self.cfg.scene, self.cfg.task
+        sc = self.cfg.scene
         self.render_mode = render_mode
         self._renderer = None
         self._viewer = None
@@ -47,6 +48,15 @@ class SysmicBotEnv(gym.Env):
         self.model = mujoco.MjModel.from_xml_path(str(sc.scene_xml))
         self.model.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
         self.model.opt.impratio = 10.0
+        if sc.arm_torque_limit is not None:              # sysmic_v2.xml stays untouched; override in the compiled model
+            lim = float(sc.arm_torque_limit)
+            for s in SIDES:
+                for n in ARMS[s].joints[:5]:
+                    self.model.jnt_actfrcrange[self.model.joint(n).id] = (-lim, lim)
+        if sc.gripper_torque_limit is not None:
+            lim = float(sc.gripper_torque_limit)
+            for s in SIDES:
+                self.model.jnt_actfrcrange[self.model.joint(ARMS[s].joints[5]).id] = (-lim, lim)
         self.data = mujoco.MjData(self.model)
         self.arms = ARMS
         self.specs = OBJECT_SPECS
@@ -68,6 +78,7 @@ class SysmicBotEnv(gym.Env):
         self.smoothed = np.zeros(13, dtype=np.float32)
         self.ever_grasped, self.hold, self.rest_com_z = False, 0, 0.0
         self.reach_fallback = False
+        self.ep_pitch = None                                          # grasp pitch of this episode (bars / steep rims)
         self._baseline_pairs = set()
         self.present = {n: True for n in self.object_names}          # which utensils are on the shelf this episode
         self._grids = {}                                              # reachable-goal grids, see _goal_grid()
@@ -165,7 +176,7 @@ class SysmicBotEnv(gym.Env):
     def _set_active(self, obj_name, sides):
         self.obj_name, self.sides, self.side = obj_name, tuple(sides), sides[0]
         self.active_idx = self.object_names.index(obj_name)
-        self.spec = self.specs[obj_name]
+        self.obj_spec = self.specs[obj_name]
         self.action_mask = np.zeros(13, dtype=np.float32)
         self.action_mask[0] = 1.0
         for s in self.sides:
@@ -242,18 +253,52 @@ class SysmicBotEnv(gym.Env):
                     return np.array([*(t[:2] / np.linalg.norm(t[:2])), 0.0])
         return np.array([*(v[:2] / np.linalg.norm(v[:2])), 0.0])
 
-    def _pitch(self):
-        tc = self.cfg.task
-        return {"rim": tc.rim_pitch, "stem": tc.stem_pitch, "handle": tc.handle_pitch}[self.spec.grasp_style]
+    def steep(self):
+        """Steep-walled rim (bowl, tumbler, ramekin): pinched from the side with the finger's face flat on the wall."""
+        return self.obj_spec.grasp_style == "rim" and self.obj_spec.wall_slope > self.cfg.task.rim_side_slope
+
+    def _pitch(self, p=None, sides=None):
+        """Grasp tool pitch. Bars and steep rims: from `reach_pitch`, steep near the arms, flatter further out, by the
+        horizontal distance of p from the active arms' pan joints (rounded to 0.05 rad, so goal grids can be cached per
+        pitch). With one arm the pitch at the START position is kept for the whole episode (`ep_pitch`; the object is
+        held rigidly, so the hand cannot change its pitch on the way without tilting it). Others: fixed per style."""
+        tc, spec = self.cfg.task, self.obj_spec
+        if spec.grasp_style == "bar" or self.steep():
+            if self.ep_pitch is not None:
+                return self.ep_pitch
+            if p is None:
+                p = self.object_pos()
+            d = np.mean([np.linalg.norm(np.asarray(p)[:2] - self.pan_xy[s]) for s in (sides or self.sides)])
+            d0, p0, d1, p1 = tc.reach_pitch
+            return round(float(np.interp(d, (d0, d1), (p0, p1))) / 0.05) * 0.05
+        return tc.rim_pitch
+
+    def aimed(self, name=None):
+        """Objects whose yaw must follow the grasping arm (their grasp axis is fixed in the object): bars."""
+        return self.specs[name or self.obj_name].grasp_style == "bar"
 
     def yaw_to_arm(self, p, side):
-        """Object yaw that points its local +x (the mug handle) from p back along the arm's natural heading."""
-        h = self.heading(side, p, self._pitch())
+        """Object yaw that points its local +x (the cutlery's handle end) from p back along the arm's natural heading
+        (at the grasp point)."""
+        pitch = self._pitch(p, (side,))
+        h = self.heading(side, p, pitch)
+        for _ in range(2):                                       # the grasp point is grasp_r along +x from the origin
+            q = np.asarray(p, dtype=np.float64) - self.obj_spec.grasp_r * h
+            h = self.heading(side, q, pitch)
         return float(np.arctan2(-h[1], -h[0]))
 
+    def fits_shelf(self, name, yaw, slot_half=None):
+        """Does a bar object (footprint: rectangle extent x radius around its origin) turned to `yaw` lie within the
+        shelf depth (centred on the shelf, as _shelf_row puts it) and within +-slot_half (default footprint_y) in y?"""
+        spec = self.specs[name]
+        c, s = abs(np.cos(yaw)), abs(np.sin(yaw))
+        hx_obj, hy_obj = spec.extent * c + spec.radius * s, spec.extent * s + spec.radius * c
+        return hx_obj <= self.shelf[3] - 0.002 and hy_obj <= (spec.footprint_y if slot_half is None else slot_half)
+
     def close_signed(self):
-        """Rim grasps need the jaw on the outside of the wall (the thick fixed finger goes inside); others are symmetric."""
-        return self.spec.grasp_style == "rim"
+        """Rim grasps need the jaw on a given side of the wall (sloped: jaw outside, the thick fixed finger inside;
+        steep: finger outside, flat on the wall); others are symmetric."""
+        return self.obj_spec.grasp_style == "rim"
 
     def grasp_plan(self, obj_pos=None, sides=None, obj_yaw=None, headings=None):
         """{side: (grasp_point, tool_axis, close_axis)} for the active object with its base centre at obj_pos / yaw obj_yaw
@@ -261,73 +306,102 @@ class SysmicBotEnv(gym.Env):
 
         The arms have 5 joints, so the tool heading is not free: every grasp prescribes only the tool pitch and the
         closing direction; the heading is the arm's (default: `heading()`, or `headings[side]`, e.g. the current one).
-        rim    : pitch `rim_pitch`; jaw closes across the rim wall from the outside. One arm: the robot-facing point of
-                 the rim. Both arms: points `bimanual_rim_angle` either side of it (left hand +y, right hand -y).
-        stem   : one arm, pitch `stem_pitch`; jaws close horizontally across the stem.
-        handle : one arm, nominal pitch `handle_pitch`; point on the handle's flat outer bar, the jaws close along the
-                 normal of the loop's plane (on its flat faces). reset() aims the handle at the grasping arm, so the tool
-                 points roughly along the handle towards the body.
-        For rim and handle grasps the closing axis is the surface normal (so the finger lies flat on the wall / handle);
-        the tool may turn about it, and the returned tool axis is only the nominal one (made perpendicular to it).
+        rim    : pinch across the rim wall. Sloped walls (plate): jaw outside, closing inwards; pitch `rim_pitch`, one
+                 arm at the robot-facing point of the rim, both arms `bimanual_rim_angle` either side of it (left hand
+                 +y, right hand -y). Steep walls (> `rim_side_slope`: bowl, tumbler, ramekin): the fixed finger outside with
+                 its face flat on the wall, the jaw inside closing outwards; pitch from `reach_pitch`, at the point
+                 where that is possible with the arm's heading (see _side_radial).
+        bar    : one arm, pitch from `reach_pitch`; point grasp_r along the object's +x (the bar), the jaws close
+                 horizontally across it. reset() turns the object so the bar lies along the arm's heading.
+        For rim grasps the closing axis is the wall normal (steep: the finger lies flat on the wall); the tool may turn
+        about it, and the returned tool axis is only the nominal one (made perpendicular to it).
+        Each object's `ObjectSpec.grasp_offset` then moves the point (depth along the tool, shift along the closing axis).
         Used by the reward (reach term), the observation, the reachability filter and the expert.
         """
         plan = self._grasp_plan(obj_pos, sides, obj_yaw, headings)
-        return {s: (p - self.grip_shift() * c, t, c) for s, (p, t, c) in plan.items()}
+        depth = self.obj_spec.grasp_offset[0]                   # per-object: deeper into the jaw along the tool
+        return {s: (p - self.grip_shift() * c + depth * t, t, c) for s, (p, t, c) in plan.items()}
 
     def grip_shift(self):
         """The plan's point is the hand's GRASP POINT, placed so the fixed finger just touches the gripped part: for a
         round part or a thin wall touched by the finger's edge the grasp point is where a GRASP_ROD_R rod's centre sits
-        (shift = difference in half-thickness along the closing axis); for the flat handle (the closing axis is then the
-        finger FACE normal, see face_aligned()) the face lies face_dist from the grasp point."""
-        return (ARMS["left"].face_dist if self.face_aligned() else GRASP_ROD_R) - self.spec.grip_half
+        (shift = difference in half-thickness along the closing axis); for a steep wall (the closing axis is then the
+        finger FACE normal, see face_aligned()) the face lies face_dist from the grasp point. Minus the object's
+        grasp_offset[1]."""
+        base = (ARMS["left"].face_dist if self.face_aligned() else GRASP_ROD_R) - self.obj_spec.grip_half
+        return base - self.obj_spec.grasp_offset[1]             # per-object correction along the closing axis
 
     def face_aligned(self):
-        """Handle: the finger's inner face lies flat on the handle (its normal = the plan's closing axis). Dish walls
-        are too steep for that (the tool would have to point ~85 deg down), so rims align the jaw's closing axis."""
-        return self.spec.grasp_style == "handle"
+        """Steep rims: the finger's inner face lies flat on the wall (its normal = the plan's
+        closing axis). The face is tilted ~29 deg to the tool, so along a steep wall the thickening finger would cut
+        into it behind the grasp point. Sloped dish walls (plate) are pinched with the jaw's closing axis on the wall
+        normal instead (the finger's edge touches; face-aligned the tool would have to point ~85 deg down)."""
+        return self.steep()
 
     def _grasp_plan(self, obj_pos, sides, obj_yaw, headings):
         sides = tuple(sides or self.sides)
         o = self.object_pos() if obj_pos is None else np.asarray(obj_pos, dtype=np.float64)
         yaw = self.object_yaw() if obj_yaw is None else float(obj_yaw)
-        spec, tc = self.spec, self.cfg.task
+        spec, tc = self.obj_spec, self.cfg.task
         up = np.array([0.0, 0.0, 1.0])
         z = o[2] + spec.grasp_z
 
         def tool(h, pitch):
             return np.cos(pitch) * h - np.sin(pitch) * up
 
-        pitch = self._pitch()
+        pitch = self._pitch(o, sides)
 
         def head(s, p):
             return headings[s] if headings and s in headings else self.heading(s, p, pitch)
 
         if spec.grasp_style == "rim":
-            angles = {"left": tc.bimanual_rim_angle, "right": -tc.bimanual_rim_angle} if len(sides) == 2 else {sides[0]: 0.0}
+            if spec.wall_slope > tc.rim_side_slope:
+                radials = {s: self._side_radial(s, o, z, pitch) for s in sides}
+            else:
+                angles = {"left": tc.bimanual_rim_angle, "right": -tc.bimanual_rim_angle} if len(sides) == 2 else {sides[0]: 0.0}
+                radials = {s: np.array([-np.cos(a), np.sin(a), 0.0]) for s, a in angles.items()}   # 0 = towards the robot
             plan = {}
-            for s, a in angles.items():
-                radial = np.array([-np.cos(a), np.sin(a), 0.0])    # axis -> grasp point (0 = towards the robot, -x)
+            for s, radial in radials.items():                       # radial: axis -> grasp point
                 p = o + spec.grasp_r * radial
                 p[2] = z
-                # wall normal pointing into the dish: the jaws close along it, the jaw from outside (finger inside, flat
-                # on the wall); the tool may turn about it, so the nominal tool is made perpendicular to it
                 inward = -np.sin(spec.wall_slope) * radial + np.cos(spec.wall_slope) * up
-                plan[s] = (p, _perp(tool(head(s, p), tc.rim_pitch), inward), inward)
+                t = tool(head(s, p), pitch)
+                if self.steep():     # finger OUTSIDE, its face flat on the wall; the jaw closes outwards from inside
+                    plan[s] = (p, t, -inward)
+                else:                # jaw closes inwards from outside (the finger inside, its edge on the wall); the
+                    plan[s] = (p, _perp(t, inward), inward)   # tool may turn about the normal: made perpendicular
             return plan
         if len(sides) != 1:
             raise ValueError(f"{spec.name} ({spec.grasp_style} grasp) is carried with one arm")
         s = sides[0]
-        if spec.grasp_style == "stem":
-            p = np.array([o[0], o[1], z])
-            h = head(s, p)
-            return {s: (p, tool(h, tc.stem_pitch), np.cross(up, h))}
-        if spec.grasp_style == "handle":
-            hd = np.array([np.cos(yaw), np.sin(yaw), 0.0])        # handle direction (object's local +x)
-            p = o + spec.grasp_r * hd
+        if spec.grasp_style == "bar":
+            bd = np.array([np.cos(yaw), np.sin(yaw), 0.0])        # bar direction (object's local +x)
+            p = o + spec.grasp_r * bd
             p[2] = z
-            n = np.cross(up, hd)                                  # normal of the handle loop's plane: jaws on its faces
-            return {s: (p, _perp(tool(head(s, p), tc.handle_pitch), n), n)}
+            n = np.cross(up, bd)                                  # jaws close horizontally across the bar
+            return {s: (p, _perp(tool(head(s, p), pitch), n), n)}
         raise ValueError(f"unknown grasp_style {spec.grasp_style!r}")
+
+    def _side_radial(self, side, o, z, pitch):
+        """Steep rim: unit horizontal direction axis -> grasp point where the finger's face can lie flat on the OUTER
+        wall surface with the tool at the arm's heading h and `pitch` down. The face normal (into the finger = the
+        outward wall normal n) is tilted out of the plane normal to the tool by phi (~29 deg, ArmSpec.face_normal):
+        tool . n = -sin(phi), which gives h . radial = -(sin(phi) + sin(pitch) cos(slope)) / (cos(pitch) sin(slope))
+        (vertical wall, pitch 0.85: the grasp point is ~137 deg from the heading, on the near half). Of the two
+        solutions the left arm takes the one left of its heading, the right arm the one on its right: with two arms
+        the hands would hold a steep dish on its left and right sides. The heading is the natural one at the grasp point
+        (a fixed point, found by iteration)."""
+        spec, arm = self.obj_spec, ARMS[side]
+        sin_phi = -float(np.dot(arm.face_normal, arm.tool_axis)) / np.linalg.norm(arm.face_normal)
+        a = spec.wall_slope
+        c0 = float(np.clip(-(sin_phi + np.sin(pitch) * np.cos(a)) / (np.cos(pitch) * np.sin(a)), -1, 1))
+        sgn = 1.0 if side == "left" else -1.0
+        p = np.array([o[0], o[1], z])
+        for _ in range(4):
+            h = self.heading(side, p, pitch)
+            radial = c0 * h + sgn * np.sqrt(1 - c0 ** 2) * np.cross([0.0, 0.0, 1.0], h)
+            p = np.array([o[0], o[1], z]) + spec.grasp_r * radial
+        return radial
 
     def grasp_axes(self, side, tool_now):
         """(tool_axis, close_axis) targets for an arm whose tool currently points along tool_now (heading kept)."""
@@ -463,12 +537,12 @@ class SysmicBotEnv(gym.Env):
             return np.linalg.norm(pts - goals[side][0], axis=1) + 0.10 * self._axis_err(axes, goals[side][1])
 
         e1 = err(sides[0])
-        qs1, lifts1 = self._cloud[sides[0]][3], self._cloud[sides[0]][2]
+        lifts1 = self._cloud[sides[0]][2]
         if len(sides) == 1:
             i = int(np.argmin(e1))
             return float(lifts1[i]), {sides[0]: self._roll_to(sides[0], i, goals[sides[0]])}, float(e1[i])
         e2 = err(sides[1])
-        lifts2, qs2 = self._cloud[sides[1]][2], self._cloud[sides[1]][3]
+        lifts2 = self._cloud[sides[1]][2]
         best = None
         for i in np.argsort(e1)[:100]:
             tot = e2 + 5.0 * np.abs(lifts2 - lifts1[i])
@@ -628,7 +702,7 @@ class SysmicBotEnv(gym.Env):
     def _goal_grid(self, name, sides):
         """World xy of goal positions (at table height, `goal_grid` spacing, in front of the shelf) where the grasp plan
         of `name` with arm(s) `sides` is reachable. Computed once per (object, arms) at a fixed lift and cached."""
-        key = (name, tuple(sides))
+        key = (name, tuple(sides), self.ep_pitch)
         if key in self._grids:
             return self._grids[key]
         sc, m, d = self.cfg.scene, self.model, self.data
@@ -644,7 +718,7 @@ class SysmicBotEnv(gym.Env):
         for x in xs:
             for y in ys:
                 p = np.array([x, y, sc.table_z])
-                yaw = self.yaw_to_arm(p, sides[0]) if self.spec.grasp_style == "handle" else 0.0
+                yaw = self.yaw_to_arm(p, sides[0]) if self.aimed() else 0.0
                 if self.reachable(self.grasp_plan(p, sides, yaw), sides):
                     pts.append((x, y))
         sc.reach_tol = tol0
@@ -674,9 +748,11 @@ class SysmicBotEnv(gym.Env):
         for n, w, g in zip(order, half_w, gaps):
             y += g + w
             spec = self.specs[n]
-            if spec.grasp_style == "handle":         # handle points back, roughly at the arm on its side (re-aimed in reset)
-                yaw = np.pi
-                x_lo, x_hi = cx - hx + spec.extent, cx + hx - spec.radius
+            if spec.grasp_style == "bar":            # long: centred, turned so it fits (the active one is re-aimed in reset)
+                yaw = next((a for a in rng.uniform(-np.pi, np.pi, 200) if self.fits_shelf(n, a)), None)
+                if yaw is None:
+                    raise ValueError(f"{n} does not fit on the shelf at any yaw (footprint_y too small?)")
+                x_lo = x_hi = cx
             else:
                 yaw = rng.uniform(-np.pi, np.pi)
                 x_lo, x_hi = cx - hx + spec.radius, cx + hx - spec.radius
@@ -704,7 +780,7 @@ class SysmicBotEnv(gym.Env):
         self.reach_fallback = False
         if opt.get("_baseline"):
             return self._get_obs(), {}
-        spec = self.spec
+        spec = self.obj_spec
 
         # 1) the active utensil + a random number of the others in a shuffled row on the shelf (the rest are parked
         #    off-scene); the active one must be reachable by the arm(s) used
@@ -714,6 +790,7 @@ class SysmicBotEnv(gym.Env):
         present = [name] + [others[i] for i in rng.choice(len(others), k, replace=False)]
         self.present = {n: n in present for n in self.object_names}
         found = False
+        self.ep_pitch = None
         for attempt in range(100):
             poses = self._shelf_row(rng, name, bimanual, present)
             pos, yaw0 = poses[name]
@@ -728,10 +805,18 @@ class SysmicBotEnv(gym.Env):
             if bimanual and abs(pos[1]) > tc.bimanual_y_max:
                 continue
             for sides in cands:
-                if spec.grasp_style == "handle":         # the handle must point at the arm that grasps it
-                    yaw0 = self.yaw_to_arm(pos, sides[0])
-                    poses[name] = (pos, yaw0)
                 self._set_active(name, sides)
+                # one arm holds the object rigidly: its grasp pitch is kept all episode (only used by bars / steep
+                # rims); two hands may pivot a dish in their pinches, so theirs follows the distance
+                self.ep_pitch = None
+                self.ep_pitch = self._pitch(pos, sides) if len(sides) == 1 else None
+                if self.aimed():                         # the bar must lie along the grasping arm's heading
+                    yaw0 = self.yaw_to_arm(pos, sides[0])
+                    if spec.grasp_style == "bar":        # a little off the heading, and it must fit the shelf depth
+                        yaw0 += rng.uniform(-tc.bar_yaw_jitter, tc.bar_yaw_jitter)
+                        if not self.fits_shelf(name, yaw0):
+                            continue
+                    poses[name] = (pos, yaw0)
                 if self.reachable(self.grasp_plan(pos, sides, yaw0), sides):
                     found = True
                     break
@@ -766,8 +851,8 @@ class SysmicBotEnv(gym.Env):
             for _ in range(min(10, len(on))):
                 gxy = on[rng.integers(len(on))] + rng.uniform(-0.5, 0.5, 2) * sc.goal_grid
                 goal = np.array([gxy[0], gxy[1], top])
-                # the object keeps its yaw while carried, except a mug: its handle stays aimed at the arm
-                gyaw = self.yaw_to_arm(goal, sides[0]) if spec.grasp_style == "handle" else yaw0
+                # the object keeps its yaw while carried, except a bar: it turns with the arm's heading
+                gyaw = self.yaw_to_arm(goal, sides[0]) if self.aimed() else yaw0
                 if (np.all(np.abs(self.world_to_table(gxy)) <= half)
                         and self.reachable(self.grasp_plan(goal, sides, gyaw), sides)):
                     goal_ok = True
@@ -903,9 +988,9 @@ class SysmicBotEnv(gym.Env):
             self._renderer.update_scene(self.data, camera=self._cam)
             return self._renderer.render()
         if self.render_mode == "human":
-            import mujoco.viewer
+            import mujoco.viewer as mj_viewer     # local alias: a bare `import mujoco.viewer` would make `mujoco` local
             if self._viewer is None:
-                self._viewer = mujoco.viewer.launch_passive(self.model, self.data)
+                self._viewer = mj_viewer.launch_passive(self.model, self.data)
             self._viewer.sync()
 
     def close(self):
