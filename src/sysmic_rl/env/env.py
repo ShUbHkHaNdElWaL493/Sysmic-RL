@@ -1,7 +1,8 @@
 """Pick-and-place Gymnasium environment for the Sysmic bimanual robot.
 
 * The scene is the static `mjcf/sysmic_v2_scene.xml` (robot included unmodified + shelf riser + table + utensils).
-* All utensils START in a row on the shelf riser; one of them (the active one) must be moved.
+* The active utensil and a random number of the others START in a row on the shelf riser (the rest are parked
+  off-scene); the active one must be moved, the others are obstacles.
 * It must be PLACED on the destination table in front of the robot, re-posed (x, y, yaw; fixed height) every episode.
 * Plates/bowls are always carried with BOTH arms (rim pinch), the glass by its stem and the mug by its handle with ONE.
 * Every pose is randomised in place (data.qpos / model.body_pos / model.body_quat); the model is compiled once.
@@ -16,7 +17,7 @@ import gymnasium as gym
 import mujoco
 import numpy as np
 
-from .config import ARMS, OBJECT_SPECS, SysmicBotConfig
+from .config import ARMS, GRASP_ROD_R, OBJECT_SPECS, SysmicBotConfig
 
 SIDES = ("left", "right")
 
@@ -68,6 +69,9 @@ class SysmicBotEnv(gym.Env):
         self.ever_grasped, self.hold, self.rest_com_z = False, 0, 0.0
         self.reach_fallback = False
         self._baseline_pairs = set()
+        self.present = {n: True for n in self.object_names}          # which utensils are on the shelf this episode
+        self._grids = {}                                              # reachable-goal grids, see _goal_grid()
+        self.park_xy = [(1.5, 1.0 + 0.3 * i) for i in range(len(self.object_names))]   # off-scene spots for the rest
         self._set_active(self.obj_name, ("left",))
         self._set_home()
         mujoco.mj_forward(self.model, self.data)
@@ -137,6 +141,7 @@ class SysmicBotEnv(gym.Env):
         self.robot_geoms = np.where((gb != 0) & ~table_geoms & (self.geom_obj < 0)
                                     & ((m.geom_contype != 0) | (m.geom_conaffinity != 0)))[0]
         self._movable = table_geoms | (self.geom_obj >= 0)   # ignored by the reach cloud's collision filter
+        self._rdata = mujoco.MjData(m)                        # scratch data for the reachability IK
         self._fric0 = m.geom_friction.copy()
         self._mass0 = m.body_mass.copy()
         self._inertia0 = m.body_inertia.copy()
@@ -153,8 +158,9 @@ class SysmicBotEnv(gym.Env):
         # fingertips may touch the shelf / base (needed to pinch a plate lying flat) without penalty
         gb = m.geom_bodyid
         self.geom_surface = (gb == m.body("base_link").id) | (np.arange(m.ngeom) == m.geom("shelf_top").id)
-        # where each arm's pan axis meets the ground plan (xy): sets the arm's natural approach heading
-        self.pan_xy = {s: self.data.xanchor[m.joint(ARMS[s].joints[0]).id][:2].copy() for s in SIDES}
+        # each arm's pan joint: its (tilted) axis sets the plane the arm works in, i.e. its natural tool heading
+        self.pan_jid = {s: m.joint(ARMS[s].joints[0]).id for s in SIDES}
+        self.pan_xy = {s: self.data.xanchor[self.pan_jid[s]][:2].copy() for s in SIDES}
 
     def _set_active(self, obj_name, sides):
         self.obj_name, self.sides, self.side = obj_name, tuple(sides), sides[0]
@@ -213,37 +219,74 @@ class SysmicBotEnv(gym.Env):
         return float(np.linalg.norm(self.data.cvel[self.obj_body[self.obj_name]][3:]))
 
     # ------------------------------------------------------------ grasp plan
-    def heading(self, side, p):
-        """Horizontal unit vector from the arm's pan axis to point p: the arm's natural approach heading."""
-        v = np.asarray(p[:2], dtype=np.float64) - self.pan_xy[side]
-        return np.array([*(v / np.linalg.norm(v)), 0.0])
+    def heading(self, side, p, pitch=None):
+        """Horizontal unit vector the arm's tool naturally points along when its grasp point is at p.
+
+        The shoulder/elbow/wrist-flex joints bend the arm in a plane that contains the (tilted) pan axis, and the tool
+        lies in that plane. So for a given tool `pitch` the heading follows from the plane through the pan axis and p
+        (pointing away from the axis). Without a pitch (or if it is impossible in that plane): from the pan axis to p.
+        Uses the current lift height."""
+        j = self.pan_jid[side]
+        c, a = self.data.xanchor[j], self.data.xaxis[j]
+        v = np.asarray(p, dtype=np.float64) - c
+        if pitch is not None:
+            u = v - (v @ a) * a                                   # in-plane, perpendicular to the axis, towards p
+            n = np.linalg.norm(u)
+            r = np.hypot(u[2], a[2])
+            if n > 1e-6 and r > 1e-6 and abs(np.sin(pitch)) <= r * 0.999:
+                u /= n
+                phi, acs = np.arctan2(a[2], u[2]), np.arccos(-np.sin(pitch) / r)
+                th = max((phi + acs, phi - acs), key=np.cos)      # tool = cos(th) u + sin(th) a, outward branch
+                t = np.cos(th) * u + np.sin(th) * a
+                if np.linalg.norm(t[:2]) > 1e-6:
+                    return np.array([*(t[:2] / np.linalg.norm(t[:2])), 0.0])
+        return np.array([*(v[:2] / np.linalg.norm(v[:2])), 0.0])
+
+    def _pitch(self):
+        tc = self.cfg.task
+        return {"rim": tc.rim_pitch, "stem": tc.stem_pitch, "handle": tc.handle_pitch}[self.spec.grasp_style]
 
     def yaw_to_arm(self, p, side):
-        """Object yaw that points its local +x (the mug handle) from p towards the arm's pan axis."""
-        v = self.pan_xy[side] - np.asarray(p[:2], dtype=np.float64)
-        return float(np.arctan2(v[1], v[0]))
+        """Object yaw that points its local +x (the mug handle) from p back along the arm's natural heading."""
+        h = self.heading(side, p, self._pitch())
+        return float(np.arctan2(-h[1], -h[0]))
 
     def close_signed(self):
         """Rim grasps need the jaw on the outside of the wall (the thick fixed finger goes inside); others are symmetric."""
         return self.spec.grasp_style == "rim"
 
-    def heading_free(self):
-        """Stem/rim grasps only fix the tool pitch: the heading follows the arm. A handle fixes the full direction."""
-        return self.spec.grasp_style != "handle"
-
     def grasp_plan(self, obj_pos=None, sides=None, obj_yaw=None, headings=None):
         """{side: (grasp_point, tool_axis, close_axis)} for the active object with its base centre at obj_pos / yaw obj_yaw
         (default: where it is now). close_axis = direction the jaw must move when closing (perpendicular to tool_axis).
 
-        The arms have 5 joints, so the tool heading is not free: for "rim"/"stem" only the pitch is prescribed and the
-        heading is the arm's (default: `heading()`, or `headings[side]`, e.g. the current tool heading).
+        The arms have 5 joints, so the tool heading is not free: every grasp prescribes only the tool pitch and the
+        closing direction; the heading is the arm's (default: `heading()`, or `headings[side]`, e.g. the current one).
         rim    : pitch `rim_pitch`; jaw closes across the rim wall from the outside. One arm: the robot-facing point of
                  the rim. Both arms: points `bimanual_rim_angle` either side of it (left hand +y, right hand -y).
         stem   : one arm, pitch `stem_pitch`; jaws close horizontally across the stem.
-        handle : one arm; tool along the handle towards the body, pitch `handle_pitch`; the jaws close on both flat sides
-                 of the handle loop (outer bar between them).
+        handle : one arm, nominal pitch `handle_pitch`; point on the handle's flat outer bar, the jaws close along the
+                 normal of the loop's plane (on its flat faces). reset() aims the handle at the grasping arm, so the tool
+                 points roughly along the handle towards the body.
+        For rim and handle grasps the closing axis is the surface normal (so the finger lies flat on the wall / handle);
+        the tool may turn about it, and the returned tool axis is only the nominal one (made perpendicular to it).
         Used by the reward (reach term), the observation, the reachability filter and the expert.
         """
+        plan = self._grasp_plan(obj_pos, sides, obj_yaw, headings)
+        return {s: (p - self.grip_shift() * c, t, c) for s, (p, t, c) in plan.items()}
+
+    def grip_shift(self):
+        """The plan's point is the hand's GRASP POINT, placed so the fixed finger just touches the gripped part: for a
+        round part or a thin wall touched by the finger's edge the grasp point is where a GRASP_ROD_R rod's centre sits
+        (shift = difference in half-thickness along the closing axis); for the flat handle (the closing axis is then the
+        finger FACE normal, see face_aligned()) the face lies face_dist from the grasp point."""
+        return (ARMS["left"].face_dist if self.face_aligned() else GRASP_ROD_R) - self.spec.grip_half
+
+    def face_aligned(self):
+        """Handle: the finger's inner face lies flat on the handle (its normal = the plan's closing axis). Dish walls
+        are too steep for that (the tool would have to point ~85 deg down), so rims align the jaw's closing axis."""
+        return self.spec.grasp_style == "handle"
+
+    def _grasp_plan(self, obj_pos, sides, obj_yaw, headings):
         sides = tuple(sides or self.sides)
         o = self.object_pos() if obj_pos is None else np.asarray(obj_pos, dtype=np.float64)
         yaw = self.object_yaw() if obj_yaw is None else float(obj_yaw)
@@ -254,8 +297,10 @@ class SysmicBotEnv(gym.Env):
         def tool(h, pitch):
             return np.cos(pitch) * h - np.sin(pitch) * up
 
+        pitch = self._pitch()
+
         def head(s, p):
-            return headings[s] if headings and s in headings else self.heading(s, p)
+            return headings[s] if headings and s in headings else self.heading(s, p, pitch)
 
         if spec.grasp_style == "rim":
             angles = {"left": tc.bimanual_rim_angle, "right": -tc.bimanual_rim_angle} if len(sides) == 2 else {sides[0]: 0.0}
@@ -264,10 +309,10 @@ class SysmicBotEnv(gym.Env):
                 radial = np.array([-np.cos(a), np.sin(a), 0.0])    # axis -> grasp point (0 = towards the robot, -x)
                 p = o + spec.grasp_r * radial
                 p[2] = z
-                t = tool(head(s, p), tc.rim_pitch)
-                # wall normal pointing into the dish: the jaw moves along it from outside (finger inside)
+                # wall normal pointing into the dish: the jaws close along it, the jaw from outside (finger inside, flat
+                # on the wall); the tool may turn about it, so the nominal tool is made perpendicular to it
                 inward = -np.sin(spec.wall_slope) * radial + np.cos(spec.wall_slope) * up
-                plan[s] = (p, t, _perp(inward, t))
+                plan[s] = (p, _perp(tool(head(s, p), tc.rim_pitch), inward), inward)
             return plan
         if len(sides) != 1:
             raise ValueError(f"{spec.name} ({spec.grasp_style} grasp) is carried with one arm")
@@ -280,14 +325,15 @@ class SysmicBotEnv(gym.Env):
             hd = np.array([np.cos(yaw), np.sin(yaw), 0.0])        # handle direction (object's local +x)
             p = o + spec.grasp_r * hd
             p[2] = z
-            return {s: (p, tool(-hd, tc.handle_pitch), np.cross(up, -hd))}
+            n = np.cross(up, hd)                                  # normal of the handle loop's plane: jaws on its faces
+            return {s: (p, _perp(tool(head(s, p), tc.handle_pitch), n), n)}
         raise ValueError(f"unknown grasp_style {spec.grasp_style!r}")
 
     def grasp_axes(self, side, tool_now):
         """(tool_axis, close_axis) targets for an arm whose tool currently points along tool_now (heading kept)."""
         h = np.array([tool_now[0], tool_now[1], 0.0])
         n = np.linalg.norm(h)
-        heads = {side: h / n} if self.heading_free() and n > 1e-3 else None
+        heads = {side: h / n} if n > 1e-3 else None
         _, t, c = self.grasp_plan(headings=heads)[side]
         return t, c
 
@@ -332,24 +378,74 @@ class SysmicBotEnv(gym.Env):
         return cloud
 
     def _axis_err(self, axes, axis):
-        """Angle between sampled tool axes and the planned one: full direction for a handle, pitch only otherwise."""
-        if self.heading_free():
-            return np.abs(np.arcsin(np.clip(axes[:, 2], -1, 1)) - np.arcsin(np.clip(axis[2], -1, 1)))
-        return np.arccos(np.clip(axes @ axis, -1, 1))
+        """Pitch difference between sampled tool axes and the planned one, plus how far the sampled heading lies outside
+        a cone of `reach_heading_tol` around the planned heading (the heading follows the arm, but must not flip)."""
+        pitch = np.abs(np.arcsin(np.clip(axes[:, 2], -1, 1)) - np.arcsin(np.clip(axis[2], -1, 1)))
+        h = axes[:, :2] / np.maximum(np.linalg.norm(axes[:, :2], axis=1, keepdims=True), 1e-9)
+        h0 = axis[:2] / max(np.linalg.norm(axis[:2]), 1e-9)
+        head = np.arccos(np.clip(h @ h0, -1, 1))
+        return pitch + np.maximum(0.0, head - self.cfg.scene.reach_heading_tol)
 
     def reachable(self, plan, sides=None):
-        """Can the active arm(s) reach this grasp plan? Point + tool axis (pitch only when the heading is free); the
-        closing direction is free: the wrist roll turns about the tool axis and the grasp point sits ~on that axis."""
+        """Can the active arm(s) reach this grasp plan: the point and the tool pitch (heading within reach_heading_tol of
+        the plan's)? The closing direction is free: the wrist roll turns about the tool axis and the grasp point sits
+        ~on that axis. A quick reach-cloud test, then (reach_ik) a short IK from the best sample, which makes it exact
+        (the cloud is too sparse near the edge of the reach). Collisions are not checked."""
         if self._cloud is None:
             return True
         sc = self.cfg.scene
-        for s in (sides or self.sides):
+        sides = tuple(sides or self.sides)
+        cost = {}
+        for s in sides:
             pt, axis = plan[s][0], plan[s][1]
             pts, axes = self._cloud[s][0], self._cloud[s][1]
-            sel = self._axis_err(axes, axis) < sc.reach_axis_tol
-            if not sel.any() or np.min(np.linalg.norm(pts[sel] - pt, axis=1)) > sc.reach_tol:
+            dist, ax = np.linalg.norm(pts - pt, axis=1), self._axis_err(axes, axis)
+            sel = ax < sc.reach_axis_tol
+            if not sel.any() or np.min(dist[sel]) > sc.reach_tol:
                 return False
-        return True
+            cost[s] = dist + 0.1 * ax + 10.0 * (ax >= sc.reach_axis_tol)
+        return self._ik_reach(plan, sides, cost) if sc.reach_ik else True
+
+    def _ik_reach(self, plan, sides, cost):
+        """Damped-least-squares IK (lift + 5 joints per arm, on a scratch MjData) for the plan's points and tool pitch,
+        seeded by the cheapest cloud samples (both arms: similar lift, it is shared)."""
+        m, sc, cloud = self.model, self.cfg.scene, self._cloud
+        d = self._rdata
+        d.qpos[:] = self.data.qpos
+        q = self.joint_pos()
+        i = int(np.argmin(cost[sides[0]]))
+        q[0] = cloud[sides[0]][2][i]
+        st = self.sl[sides[0]].start
+        q[st:st + 5] = cloud[sides[0]][3][i]
+        if len(sides) == 2:
+            j = int(np.argmin(cost[sides[1]] + 2.0 * np.abs(cloud[sides[1]][2] - q[0])))
+            st = self.sl[sides[1]].start
+            q[st:st + 5] = cloud[sides[1]][3][j]
+        cols = np.array([0] + [k for s in sides for k in range(self.sl[s].start, self.sl[s].start + 5)])
+        dofs, lo, hi = self.dof_idx[cols], self.lo[cols], self.hi[cols]
+        jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+        w = 0.2                                                   # 1 unit of tool-z error ~ 0.2 m
+        for _ in range(sc.reach_ik_iters):
+            d.qpos[self.q_idx] = q
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_comPos(m, d)
+            J, err, ok = [], [], True
+            for s in sides:
+                b = self.finger_bid[s]
+                R = d.xmat[b].reshape(3, 3)
+                p, t = d.xpos[b] + R @ np.array(ARMS[s].grasp_offset), R @ np.array(ARMS[s].tool_axis)
+                ep, ez = plan[s][0] - p, plan[s][1][2] - t[2]
+                ok &= np.linalg.norm(ep) < sc.reach_ik_tol and abs(ez) < 0.05
+                mujoco.mj_jac(m, d, jp, jr, p, b)
+                J += [jp[:, dofs], w * (jr[0, dofs] * t[1] - jr[1, dofs] * t[0])[None]]   # d(t_z)/dq = (w x t)_z
+                err += [ep, [w * ez]]
+            if ok:
+                return True
+            J, err = np.vstack(J), np.concatenate(err)
+            dq = J.T @ np.linalg.solve(J @ J.T + 1e-4 * np.eye(len(err)), err)
+            dq *= min(1.0, 0.2 / max(np.max(np.abs(dq)), 1e-9))
+            q[cols] = np.clip(q[cols] + dq, lo, hi)
+        return False
 
     def seed_config(self, goals):
         """Global-IK seed: best sampled joint configuration for {side: (point, axis[, close_axis])}.
@@ -466,7 +562,9 @@ class SysmicBotEnv(gym.Env):
         plan = self.grasp_plan()
         plan_rel = np.concatenate([plan[s][0] - gp[s] if s in plan else np.zeros(3) for s in SIDES])
         flags = np.array([f for s in SIDES for f in self._grasp_flags(s)], dtype=np.float64)
-        others = np.concatenate([d.xpos[self.obj_body[n]] for n in self.object_names if n != self.obj_name] or [[]])
+        rest = [n for n in self.object_names if n != self.obj_name]
+        on_shelf = np.array([float(self.present[n]) for n in rest])
+        others = np.concatenate([d.xpos[self.obj_body[n]] * self.present[n] for n in rest] or [[]])
         return [
             ("q_norm", qn), ("qvel", qv),
             ("grasp_pos", np.r_[gp["left"], gp["right"]]),
@@ -480,7 +578,8 @@ class SysmicBotEnv(gym.Env):
             ("goal_pos", self.goal_pos), ("goal_rel_obj", self.goal_pos - d.xpos[b]),
             ("active_arm", np.array([s in self.sides for s in SIDES], dtype=np.float64)),
             ("contacts", flags),   # [left finger, left jaw, right finger, right jaw]
-            ("others_pos", others),  # positions of the inactive utensils (obstacles), object_names order
+            ("others_pos", others),  # positions of the inactive utensils on the shelf (zeros if absent), object_names order
+            ("others_present", on_shelf),   # 1 if that utensil is on the shelf this episode
         ]
 
     def _get_obs(self):
@@ -526,12 +625,43 @@ class SysmicBotEnv(gym.Env):
                 return True
         return False
 
-    def _shelf_row(self, rng, active, bimanual):
-        """{name: (world pos of base centre, yaw)} for every utensil: a row along the shelf (y) in shuffled order
-        with random spacing. Bimanual episodes put the active utensil in a middle slot (both arms need small |y|)."""
+    def _goal_grid(self, name, sides):
+        """World xy of goal positions (at table height, `goal_grid` spacing, in front of the shelf) where the grasp plan
+        of `name` with arm(s) `sides` is reachable. Computed once per (object, arms) at a fixed lift and cached."""
+        key = (name, tuple(sides))
+        if key in self._grids:
+            return self._grids[key]
+        sc, m, d = self.cfg.scene, self.model, self.data
+        saved, prev = d.qpos[self.q_idx[0]], (self.obj_name, self.sides)
+        d.qpos[self.q_idx[0]] = self.lo[0]
+        mujoco.mj_kinematics(m, d)
+        self._set_active(name, sides)
+        g = sc.goal_grid
+        xs = np.arange(self.front_x, self.front_x + 0.30, g)
+        ys = np.arange(-0.40, 0.40 + 1e-9, g)
+        pts, tol0 = [], sc.reach_tol
+        sc.reach_tol = sc.goal_reach_tol
+        for x in xs:
+            for y in ys:
+                p = np.array([x, y, sc.table_z])
+                yaw = self.yaw_to_arm(p, sides[0]) if self.spec.grasp_style == "handle" else 0.0
+                if self.reachable(self.grasp_plan(p, sides, yaw), sides):
+                    pts.append((x, y))
+        sc.reach_tol = tol0
+        self._set_active(*prev)
+        d.qpos[self.q_idx[0]] = saved
+        mujoco.mj_kinematics(m, d)
+        self._grids[key] = np.array(pts).reshape(-1, 2)
+        return self._grids[key]
+
+    def _shelf_row(self, rng, active, bimanual, names=None):
+        """{name: (world pos of base centre, yaw)} for the utensils `names` (default all): a row along the shelf (y) in
+        shuffled order with random spacing. Bimanual episodes put the active utensil in a middle slot (both arms need
+        small |y|)."""
         sc = self.cfg.scene
         cx, cy, z, hx, hy = self.shelf
-        order = [self.object_names[i] for i in rng.permutation(len(self.object_names))]
+        names = list(self.object_names if names is None else names)
+        order = [names[i] for i in rng.permutation(len(names))]
         if bimanual and len(order) > 2:
             order.remove(active)
             order.insert(int(rng.integers(1, len(order))), active)
@@ -576,26 +706,40 @@ class SysmicBotEnv(gym.Env):
             return self._get_obs(), {}
         spec = self.spec
 
-        # 1) all utensils in a shuffled row on the shelf; the active one must be reachable by the arm(s) used
+        # 1) the active utensil + a random number of the others in a shuffled row on the shelf (the rest are parked
+        #    off-scene); the active one must be reachable by the arm(s) used
+        others = [n for n in self.object_names if n != name]
+        k = int(opt["n_others"]) if "n_others" in opt else int(rng.integers(sc.n_others[0], sc.n_others[1] + 1))
+        k = min(max(k, 0), len(others))
+        present = [name] + [others[i] for i in rng.choice(len(others), k, replace=False)]
+        self.present = {n: n in present for n in self.object_names}
+        found = False
         for attempt in range(100):
-            poses = self._shelf_row(rng, name, bimanual)
+            poses = self._shelf_row(rng, name, bimanual, present)
             pos, yaw0 = poses[name]
             if bimanual:
-                sides = ("left", "right")
+                cands = [("left", "right")]
             elif forced in SIDES:
-                sides = (forced,)
-            elif tc.arm_mode == "auto":
-                sides = ("left",) if pos[1] >= 0 else ("right",)
+                cands = [(forced,)]
+            elif tc.arm_mode == "auto":                  # the arm on the object's side first, else the other one
+                cands = [("left",), ("right",)] if pos[1] >= 0 else [("right",), ("left",)]
             else:
-                sides = (tc.arm_mode,)
-            if spec.grasp_style == "handle":         # the handle must point at the arm that grasps it
-                yaw0 = self.yaw_to_arm(pos, sides[0]) + rng.uniform(-0.15, 0.15)
-                poses[name] = (pos, yaw0)
-            if ((not bimanual or abs(pos[1]) <= tc.bimanual_y_max)
-                    and self.reachable(self.grasp_plan(pos, sides, yaw0), sides)):
+                cands = [(tc.arm_mode,)]
+            if bimanual and abs(pos[1]) > tc.bimanual_y_max:
+                continue
+            for sides in cands:
+                if spec.grasp_style == "handle":         # the handle must point at the arm that grasps it
+                    yaw0 = self.yaw_to_arm(pos, sides[0])
+                    poses[name] = (pos, yaw0)
+                self._set_active(name, sides)
+                if self.reachable(self.grasp_plan(pos, sides, yaw0), sides):
+                    found = True
+                    break
+            if found:
                 break
-        else:
+        if not found:
             self.reach_fallback = True
+            sides = cands[0]
         self._set_active(name, sides)
 
         # 2) destination table in front of the robot (x, y, yaw; fixed height) + a goal on it, reachable by the
@@ -612,13 +756,20 @@ class SysmicBotEnv(gym.Env):
             if "table_pos" not in opt and self._table_collides():
                 continue
             half = np.maximum(self.table_half - spec.extent - sc.goal_margin, 0.0)
-            for _ in range(20):
-                gxy = (np.array(opt["goal_pos"][:2]) if "goal_pos" in opt
-                       else self.table_to_world(rng.uniform(-1, 1, 2) * half))
+            if "goal_pos" in opt or "table_pos" in opt:
+                gxy = np.array(opt["goal_pos"][:2]) if "goal_pos" in opt else self.table_to_world(rng.uniform(-1, 1, 2) * half)
+                goal, goal_ok = np.array([gxy[0], gxy[1], top]), True
+                break
+            # candidate goals: cells of the reachable-goal grid that lie on this table (then jittered and re-checked)
+            grid = self._goal_grid(name, sides)
+            on = grid[np.all(np.abs(self.world_to_table(grid)) <= half, axis=1)] if len(grid) else grid
+            for _ in range(min(10, len(on))):
+                gxy = on[rng.integers(len(on))] + rng.uniform(-0.5, 0.5, 2) * sc.goal_grid
                 goal = np.array([gxy[0], gxy[1], top])
                 # the object keeps its yaw while carried, except a mug: its handle stays aimed at the arm
                 gyaw = self.yaw_to_arm(goal, sides[0]) if spec.grasp_style == "handle" else yaw0
-                if "goal_pos" in opt or "table_pos" in opt or self.reachable(self.grasp_plan(goal, sides, gyaw), sides):
+                if (np.all(np.abs(self.world_to_table(gxy)) <= half)
+                        and self.reachable(self.grasp_plan(goal, sides, gyaw), sides)):
                     goal_ok = True
                     break
             if goal_ok:
@@ -643,9 +794,13 @@ class SysmicBotEnv(gym.Env):
             s = rng.uniform(*tc.mass_scale)
             m.body_mass[b] = self._mass0[b] * s
             m.body_inertia[b] = self._inertia0[b] * s
-        for n, (p, oyaw) in poses.items():
+        for i, n in enumerate(self.object_names):
             qa = self.obj_qadr[n]
-            d.qpos[qa:qa + 7] = [p[0], p[1], p[2] + 0.002, *_yaw_quat(oyaw)]
+            if n in poses:
+                p, oyaw = poses[n]
+                d.qpos[qa:qa + 7] = [p[0], p[1], p[2] + 0.002, *_yaw_quat(oyaw)]
+            else:                                    # not in this episode: parked on the floor, far from everything
+                d.qpos[qa:qa + 7] = [*self.park_xy[i], 0.002, 1.0, 0.0, 0.0, 0.0]
 
         mujoco.mj_forward(m, d)
         for _ in range(30):

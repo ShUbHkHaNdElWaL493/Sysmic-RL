@@ -14,7 +14,7 @@ warnings.filterwarnings("ignore", message="No reachable table pose")
 @pytest.fixture(scope="module")
 def cfg():
     c = SysmicBotConfig()          # the real mjcf/sysmic_v2_scene.xml
-    c.scene.reach_samples = 20000  # sparser clouds make most resets fall back
+    c.scene.reach_samples = 30000  # sparser clouds make most resets fall back
     return c
 
 
@@ -28,20 +28,26 @@ def test_spaces_and_determinism(cfg):
     o1, _ = e1.reset(seed=3)
     o2, _ = e2.reset(seed=3)
     assert o1.shape == e1.observation_space.shape and np.allclose(o1, o2)
-    assert e1.obs_layout["others_pos"].stop - e1.obs_layout["others_pos"].start == 3 * (len(e1.object_names) - 1)
+    n_rest = len(e1.object_names) - 1
+    assert e1.obs_layout["others_pos"].stop - e1.obs_layout["others_pos"].start == 3 * n_rest
+    assert e1.obs_layout["others_present"].stop - e1.obs_layout["others_present"].start == n_rest
     a = e1.action_space.sample()
     s1, s2 = e1.step(a), e2.step(a)
     assert np.allclose(s1[0], s2[0]) and np.isfinite(s1[1])
 
 
 @pytest.mark.parametrize("seed", range(5))
-def test_all_utensils_settle_on_shelf(env, seed):
-    env.reset(seed=seed)
+def test_utensils_on_shelf_random_subset(env, seed):
+    _, info = env.reset(seed=seed)
     cx, cy, z, hx, hy = env.shelf
+    assert env.present[info["object"]]                       # the active utensil is always on the shelf
     spans = []
-    for n in env.object_names:
+    for i, n in enumerate(env.object_names):
         b = env.obj_body[n]
         p = env.data.xpos[b]
+        if not env.present[n]:                               # parked off-scene on the floor
+            assert np.allclose(p[:2], env.park_xy[i], atol=0.01) and p[2] < 0.01, n
+            continue
         assert abs(p[2] - z) < 0.01, n                      # resting on the shelf (not fallen, not ejected)
         assert abs(p[0] - cx) <= hx and abs(p[1] - cy) <= hy, n
         assert env.data.xmat[b][8] > np.cos(0.1), n          # upright
@@ -49,6 +55,20 @@ def test_all_utensils_settle_on_shelf(env, seed):
         spans.append((p[1] - w, p[1] + w))
     spans.sort()
     assert all(a[1] <= b[0] + 1e-3 for a, b in zip(spans, spans[1:]))   # no overlap along the shelf
+    obs = env._get_obs()
+    pres = obs[env.obs_layout["others_present"]]
+    assert pres.sum() == sum(env.present.values()) - 1
+
+
+def test_number_of_utensils_varies_and_can_be_forced(env):
+    counts = set()
+    for seed in range(12):
+        env.reset(seed=seed)
+        counts.add(sum(env.present.values()))
+    assert len(counts) > 1
+    for k in (0, 2):
+        env.reset(seed=0, options={"object": "glass", "n_others": k})
+        assert sum(env.present.values()) == k + 1
 
 
 def _ray(env, obj, origin_local, dir_local):
@@ -65,30 +85,30 @@ def _ray(env, obj, origin_local, dir_local):
 def test_utensil_shapes(env):
     env.reset(seed=0)
     down = (0, 0, -1)
-    # mug: hollow with an 8 mm solid base; the handle loop has a hole and a graspable outer bar
-    assert abs(_ray(env, "mug", (0, 0, 0.2), down) - (0.2 - 0.008)) < 1e-3
-    assert _ray(env, "mug", (0.0475, -0.05, 0.0475), (0, 1, 0)) is None          # through the handle hole
-    assert _ray(env, "mug", (0.060, -0.05, 0.0475), (0, 1, 0)) is not None       # outer bar
+    glass = env.specs["glass"]
     # wine glass: thin stem under a hollow bowl
-    assert _ray(env, "glass", (0.008, -0.05, 0.035), (0, 1, 0)) is None          # beside the stem
-    assert _ray(env, "glass", (0.0, -0.05, 0.035), (0, 1, 0)) is not None        # the stem
-    assert _ray(env, "glass", (0, 0, 0.3), down) > 0.3 - 0.075                    # bowl is hollow down to its bottom
+    assert _ray(env, "glass", (0.008, -0.05, glass.grasp_z), (0, 1, 0)) is None     # beside the stem
+    assert _ray(env, "glass", (0.0, -0.05, glass.grasp_z), (0, 1, 0)) is not None   # the stem
+    assert _ray(env, "glass", (0, 0, 0.3), down) > 0.3 - 0.068                       # bowl is hollow down to its bottom
     # bowl / plate: hollow dishes (the centre is low, the rim high)
     assert _ray(env, "bowl", (0, 0, 0.2), down) > 0.2 - 0.006
     assert _ray(env, "plate", (0, 0, 0.2), down) > 0.2 - 0.008
 
 
-def test_grasp_plans_target_handle_stem_and_rims(env):
-    env.reset(seed=1, options={"object": "mug"})
-    (p, t, c), = env.grasp_plan().values()
-    o, yaw = env.object_pos(), env.object_yaw()
-    hd = np.array([np.cos(yaw), np.sin(yaw), 0])
-    assert np.allclose(p, o + 0.060 * hd + [0, 0, 0.0475])                       # outer bar of the handle
-    assert abs(t @ c) < 1e-9 and abs(c @ hd) < 1e-9                               # jaws close across the loop
-    assert env.heading(env.side, p) @ (-hd) > np.cos(0.3)                         # handle aimed at the grasping arm
+def test_object_generator_matches_specs(tmp_path):
+    from sysmic_rl.env.config import OBJECT_SPECS
+    from sysmic_rl.env.object_generator import build
+    bodies, specs = build(mesh_dir=tmp_path)
+    assert set(specs) == set(OBJECT_SPECS) and all((tmp_path / f"{n}.obj").exists() for n in specs)
+    for n, v in specs.items():
+        for k, x in v.items():
+            assert abs(getattr(OBJECT_SPECS[n], k) - x) < 6e-4, (n, k)    # scene XML / config.py were generated by it
+
+
+def test_grasp_plans_target_stem_and_rims(env):
     env.reset(seed=1, options={"object": "glass"})
     (p, t, c), = env.grasp_plan().values()
-    assert np.allclose(p, env.object_pos() + [0, 0, 0.035]) and abs(c[2]) < 1e-9  # stem; jaws close horizontally
+    assert np.allclose(p, env.object_pos() + [0, 0, env.specs["glass"].grasp_z], atol=1.5e-3) and abs(c[2]) < 1e-9
     env.reset(seed=1, options={"object": "bowl"})
     o = env.object_pos()
     for s, (p, t, c) in env.grasp_plan().items():
@@ -156,6 +176,29 @@ def test_gripper_calibration_matches_config(cfg):
         assert np.allclose(c["tool_axis"], ARMS[s].tool_axis, atol=1e-3)
         assert np.allclose(c["close_axis"], ARMS[s].close_axis, atol=2e-3)
         assert c["jaw_q"] < cfg.task.gripper_close_q          # the jaw reaches the object before its target: it squeezes
+        # the fixed finger's inner face (probed with a 1 mm sphere) matches face_normal / face_dist
+        arm = ARMS[s]
+        spec = mujoco.MjSpec.from_file(str(cfg.scene.scene_xml))
+        b = spec.worldbody.add_body(name="probe", pos=[0, 0, 3], mocap=True)
+        b.add_geom(name="probe", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.001, 0, 0])
+        m = spec.compile()
+        d = mujoco.MjData(m)
+        mujoco.mj_forward(m, d)
+        fb, mid = m.body(arm.finger_body).id, m.body("probe").mocapid[0]
+        fg = next(g for g in range(m.ngeom) if m.geom_bodyid[g] == fb and m.geom_contype[g])
+        R, P = d.xmat[fb].reshape(3, 3), d.xpos[fb]
+        o, n = np.array(arm.grasp_offset), np.array(arm.face_normal)
+        for along in (-0.01, 0.0, 0.01):                       # points on the face plane, along the face
+            u = np.cross(n, np.cross(np.array(arm.tool_axis), n))
+            u /= np.linalg.norm(u)
+            hit = None
+            for k in np.arange(-0.01, 0.02, 0.0002):
+                d.mocap_pos[mid] = P + R @ (o + along * u + k * n)
+                mujoco.mj_kinematics(m, d)
+                if mujoco.mj_geomDistance(m, d, m.geom("probe").id, fg, 0.05, None) <= 0:
+                    hit = k + 0.001
+                    break
+            assert hit is not None and abs(hit - arm.face_dist) < 1.5e-3, (s, along, hit)
 
 
 def test_utensil_order_is_randomised(env):
@@ -181,7 +224,8 @@ def test_table_in_front_at_fixed_height(env, cfg):
         checked += 1
         assert abs(env.goal_pos[2] - env.place_z) < 1e-9
         assert np.all(np.abs(env.world_to_table(env.goal_pos[:2])) <= env.table_half)
-        assert env.reachable(env.grasp_plan(env.goal_pos), env.sides)
+        gyaw = env.yaw_to_arm(env.goal_pos, env.side) if env.spec.grasp_style == "handle" else None
+        assert env.reachable(env.grasp_plan(env.goal_pos, obj_yaw=gyaw), env.sides)
     assert checked >= 6   # fallbacks come from the sparse test cloud; see test_default_workspace_is_reachable
 
 
@@ -208,7 +252,7 @@ def test_table_collision_check_sees_the_base(env):
 
 
 def test_bimanual_for_plate_and_bowl_only(env):
-    for name, both in [("plate", True), ("bowl", True), ("glass", False), ("mug", False)]:
+    for name, both in [("plate", True), ("bowl", True), ("glass", False)]:
         for seed in range(3):
             _, info = env.reset(seed=seed, options={"object": name})
             assert (info["arm"] == "both") == both and (len(env.sides) == 2) == both
@@ -300,8 +344,9 @@ def test_default_workspace_is_reachable():
         for seed in range(15):
             _, info = env.reset(seed=seed, options={"object": name})
             assert not info["reach_fallback"], (name, seed)
+            on = {env.object_names.index(n) for n in env.object_names if env.present[n]}
             for i in range(d.ncon):                                   # no utensil spawns inside another / the robot
                 g1, g2 = d.contact.geom[i]
-                if env.geom_obj[g1] >= 0 or env.geom_obj[g2] >= 0:
+                if env.geom_obj[g1] in on or env.geom_obj[g2] in on:
                     assert d.contact.dist[i] > -2e-3, (name, seed, m.geom(g1).name, m.geom(g2).name)
             assert np.allclose(d.mocap_pos[env._goal_mocap], env.goal_pos + [0, 0, 0.03])

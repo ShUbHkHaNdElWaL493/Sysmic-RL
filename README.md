@@ -17,7 +17,7 @@ Detailed per-package references:
 ## 1. The problem in plain language
 
 We have a simulated two-armed robot on a lift. We want a **policy** (a neural network) that, given what the robot
-can sense, outputs joint commands that pick up a plate / glass / bowl / mug and put it at a goal spot on a table.
+can sense, outputs joint commands that pick up a plate / glass / bowl and put it at a goal spot on a table.
 
 Learning that from scratch by trial and error (reinforcement learning, RL) is slow because the robot must
 accidentally stumble into a successful grasp before it learns anything. So we do two things:
@@ -37,7 +37,7 @@ accidentally stumble into a successful grasp before it learns anything. So we do
 | Term | Meaning | Where it lives here |
 |---|---|---|
 | **Environment** | The simulated world. You give it an action, it returns what happened. | `env/env.py` → `SysmicBotEnv` |
-| **Observation** (`obs`) | The vector of numbers the policy sees (joint angles, object pose, goal, contacts, …). 103 numbers with 4 utensils. | `_obs_parts()` in the env; layout in `env.obs_layout` |
+| **Observation** (`obs`) | The vector of numbers the policy sees (joint angles, object pose, goal, contacts, …). 101 numbers with 3 utensils. | `_obs_parts()` in the env; layout in `env.obs_layout` |
 | **Action** | The vector the policy outputs: 13 numbers in [-1, 1] (lift + 2 arms × 6 joints). Each is "move this joint target a bit". | `step()` in the env |
 | **Reward** | A number after every step saying how well things are going. RL maximises the *sum* of rewards. | `_reward_and_flags()`; weights in `RewardConfig` |
 | **Step / Episode** | One policy decision (20 ms of sim) / one attempt at the task (≤ 400 steps). | `step()` / `reset()` |
@@ -64,7 +64,8 @@ the training code just calls it millions of times and nudges the network toward 
 src/sysmic_rl/
 ├── env/                  THE WORLD (no learning code, no torch)
 │   ├── config.py         every tunable number (dataclasses) + utensil dimensions (OBJECT_SPECS)
-│   └── env.py            the Gymnasium environment (the heart)
+│   ├── env.py            the Gymnasium environment (the heart)
+│   └── object_generator.py  generates the utensils (meshes, collision geoms, OBJECT_SPECS)
 │
 ├── imitation/            THE TEACHER
 │   ├── expert.py         scripted privileged expert (IK + state machine)
@@ -79,7 +80,7 @@ src/sysmic_rl/
 
 tests/                    pytest suite on the real scene (also re-derives the gripper calibration)
 mjcf/sysmic_v2.xml        the robot (meshes in mjcf/meshes/) — never edited by the code
-mjcf/sysmic_v2_scene.xml  the scene: <include>s the robot + shelf riser + table + goal marker + 4 utensils (poses randomised at reset)
+mjcf/sysmic_v2_scene.xml  the scene: <include>s the robot + shelf riser + table + goal marker + 3 utensils (poses randomised at reset)
 mjcf/meshes/utensils/     visual meshes of the utensils
 ```
 
@@ -126,7 +127,7 @@ policy output a (13 numbers in [-1,1])
  │ 4. clamp target to [qpos ± max_lag] and joint limits (anti-windup: target can't run away from the real joint)
  │ 5. 10 × { interpolate ctrl toward target ; mj_step }    → 10 × 2 ms = 20 ms (50 Hz control)
  ▼
- read new state → build observation (103-D) → compute reward terms → check success / failure / timeout
+ read new state → build observation (101-D) → compute reward terms → check success / failure / timeout
  ▼
  return (obs, reward, terminated, truncated, info)
 ```
@@ -139,24 +140,24 @@ outputs torques — it nudges targets. This is the same scheme as your original 
 ## 4b. Where things start and end, and one arm vs both arms
 
 ```
- robot (fixed base) ── shelf on the base (static) ← ALL utensils START here, in a shuffled row
+ robot (fixed base) ── shelf on the base (static) ← the active utensil + 0-2 others START here, in a shuffled row
         │                     │
    left arm ◄──────── active utensil ──────────► right arm
         │
         └──── destination TABLE in front: new x/y/yaw (fixed height) every episode, filtered for reach ← the active utensil is PLACED here
 ```
-* **Shelf.** The robot's shelf (z = 0.496) is too low for the arms, so the scene XML stands a 15 cm **riser** on it (`shelf_top`,
-  top z = 0.646, 13.5 × 45.5 cm), marked by the `shelf` site. Every reset
-  lays all four utensils out along it in shuffled order with random spacing and yaw; the inactive ones are obstacles (touching them is
-  a collision and their positions are in the observation). The scene is compiled once: poses are written into `data.qpos`.
+* **Shelf.** The robot's shelf (z = 0.496) is far below the arms, so the scene XML stands a **riser** in it (`shelf_top`, top z = 0.75,
+  10 cm below the table, 13.5 × 45.5 cm), marked by the `shelf` site. Every reset lays the active utensil and a random number (0–2) of the
+  others out along it in shuffled order with random spacing and yaw; the rest are parked off-scene. The others are obstacles (touching them
+  is a collision; their positions and presence flags are in the observation). The scene is compiled once: poses are written into `data.qpos`.
 * **Table.** The top height is constant (`SceneConfig.table_z` = 0.85). Each reset samples a yaw in `table_yaw` and a centre y in
   `table_y`, and puts the table's nearest edge `table_gap` in front of the shelf (written to `model.body_pos/body_quat`). It rejects
   poses that touch the robot (with `table_clearance` of margin), samples a goal on the table, and rejects it unless the grasp pose there is **reachable**
   (a reach cloud built at start-up: 50 000 random arm configurations per arm, collision-free ones kept; ~10 s).
-* **Utensils.** Realistic shapes (smooth meshes + hollow primitive collision): a parabolic plate, a bowl, a wine glass with a thin stem,
-  a hollow mug with a looped handle. **Grasps:** plate/bowl by the rim (jaw outside, finger inside), the glass by its **stem**, the mug by
-  its **handle** (aimed at the grasping arm). The 5-joint arms fix the tool heading, so a grasp prescribes the tool's pitch
-  (`rim_pitch`/`stem_pitch`/`handle_pitch`) and the closing direction; the gripper geometry is calibrated (`ArmSpec`, verified by a test).
+* **Utensils** (generated by `env/object_generator.py`: smooth meshes + hollow primitive collision): a plate with a flat floor and a
+  conical rim, a frustum bowl, a wine glass with a thin stem. **Grasps:** plate/bowl by the rim (jaw outside, finger inside), the glass by
+  its **stem**. The 5-joint arms fix the tool heading, so a grasp prescribes the tool's pitch (`rim_pitch`/`stem_pitch`) and the closing
+  direction; the gripper geometry is calibrated (`ArmSpec`, verified by a test).
 * **One arm or both.** Objects in `TaskConfig.bimanual_objects` (default plate, bowl) are **always** carried with **both** arms:
   the hands grip the rim `bimanual_rim_angle` (0.8 rad) either side of the robot-facing point (left hand +y, right hand −y), both
   must have finger+jaw contact to count as "grasped", and the expert drives both arms with one joint IK so they close, lift and
@@ -224,7 +225,7 @@ a 40 %-expert gives a 40 %-ceiling.
 ```bash
 uv run python -m sysmic_rl.imitation.collect --episodes 300 --noise 0.1 --out data/demos.h5
 ```
-Output: `data/demos.h5` (only successful episodes are kept). **Success:** ≥ 200 stored episodes, all four objects represented.
+Output: `data/demos.h5` (only successful episodes are kept). **Success:** ≥ 200 stored episodes, all three objects represented.
 
 ### Stage 5 — behaviour cloning
 ```bash
@@ -294,7 +295,7 @@ Per-object and per-arm success rates are printed.
 
 A saved artefact is only valid for the code it was made with:
 
-* **Demos (`.h5`)** contain observations (103-D), rewards, and actions made under specific settings. Change the
+* **Demos (`.h5`)** contain observations (101-D), rewards, and actions made under specific settings. Change the
   observation, the reward, the action scales, the object list, or the physics scene → re-collect.
 * **Model zips** have fixed input/output sizes and network width. Change obs size or `net` → retrain.
 * When in doubt, delete `data/` and `runs/` and redo stages 4–8. Stage 4 takes minutes.
@@ -323,7 +324,7 @@ term the agent farms (e.g. hovering near the object collects `reach` forever). F
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `ValueError` loading the scene XML | wrong scene path | `--scene-xml …` or `export SYSMIC_SCENE_XML=…` |
-| Expert stuck in `seed`/`pre`/`approach` | target unreachable or wrong tool axis | `uv run pytest -k workspace`, tune `table_gap`/`table_z`/grasp pitches; the expert has no collision avoidance (see §10) |
+| Expert in `fail` from the start / after `close` | no collision-free grasp / carry plan | print `expert.planner.why`; tune grasp pitches, `table_*`, `PlannerConfig` (see §10) |
 | `RuntimeWarning: No reachable table pose found` | `table_*` ranges don't intersect the arms' reach | widen/shift ranges towards the arms (info key `reach_fallback` marks those episodes) |
 | Plate grasp never closes on both sides | grasp offset / gripper sign / rim position | `uv run pytest -k gripper`; tune `ArmSpec.grasp_offset`, `bimanual_rim_angle` (hands too close → collide) |
 | Expert grasps but object slips | friction / grip force / wrong gripper sign | check `gripper_close_q`; add pad geoms; raise friction |
@@ -336,10 +337,10 @@ term the agent farms (e.g. hovering near the object collects `reach` forever). F
 
 ## 10. Scope & limitations (honest status)
 
-* Tested on the real `sysmic_v2_scene.xml`. Gripper geometry is calibrated and every reset finds a reachable layout, but the **scripted expert
-  does not complete episodes yet**: it is a plain IK servo without collision avoidance, the utensils sit ~1 cm apart on the shelf, the robot's
-  meshes collide as convex hulls (the lift carriage especially), and the top-heavy wine glass tips when bumped. Next step: collision-aware
-  motion (waypoints / a planner) for the expert.
+* Tested on the real `sysmic_v2_scene.xml`. Gripper geometry is calibrated and every reset finds a reachable layout. The scripted expert
+  plans collision-free, smooth motions (`imitation/planner.py`) but **completes only a fraction of episodes**: the robot model clamps every
+  arm joint to 3 N·m, which cannot hold the (heavy) arm out towards the table. See
+  [imitation/README.md](src/sysmic_rl/imitation/README.md#current-performance-700-step-episodes-20-per-object).
 * The torch/SB3 scripts (`bc.py`, `train_sac.py`, `common.py`) were not executed during development — expect small fixes.
 * State-based observations (perfect object pose). Vision would be a later distillation step.
 * One environment instance per training run (demo pre-fill assumes it).

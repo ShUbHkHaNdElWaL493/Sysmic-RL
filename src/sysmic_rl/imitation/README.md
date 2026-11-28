@@ -24,82 +24,89 @@ start: it already knows roughly what a good grasp looks like, so RL only has to 
 
 ---
 
-## `expert.py` — the scripted expert
+## `expert.py` + `planner.py` — the scripted expert
 
 ### What it is
 A hand-written controller that **cheats**: it reads the exact object pose, goal, contacts from the simulator
-(the neural network only gets the 103-number observation). It handles **one arm or both** (plates/bowls are carried bimanually). It outputs actions in the **same 13-D normalised space**
-as the policy, so its outputs are directly usable as supervised labels.
+(the neural network only gets the 101-number observation). It handles **one arm or both** (plates/bowls are carried bimanually). It
+outputs actions in the **same 13-D normalised space** as the policy, so its outputs are directly usable as supervised labels.
 
-### How it works
-1. **Targets:** `env.grasp_plan()` gives, per active arm, the grasp point and tool axis (the same plan the reward uses).
-   Pre-grasp = grasp point pulled back along the tool axis by `pre_dist`.
-   * targets = `env.grasp_plan()` (point, tool axis, closing axis): plate/bowl rim with both arms, glass stem, mug handle;
-   * the IK servos the full gripper orientation: tool axis **and** closing direction (`env.grasp_axes()` keeps the arm's heading);
-   * the joint-space seed (`env.seed_config`) already turns the wrist roll so the jaws close the right way.
-2. **Seed** (`SEED` phase, global IK): purely local IK can get stuck at joint limits (e.g. tool pointing up). So the expert first asks
-   `env.seed_config()` for the best sampled arm configuration for the pre-grasp pose and moves there **in joint space**.
-3. **Move** (`_goto`): one step of *damped-least-squares IK over all active arms at once*.
-   * Stacks, per arm, 3 position rows + 3 orientation rows (rotation about the tool axis ignored → wrist roll stays free). Unknowns: lift + 5 joints per arm.
-   * Both arms share the lift joint, so solving them together avoids conflicting lift commands.
-   * Converts `dq` into the normalised action `(q_now + dq − q_target)/scale`, clipped to [−1, 1].
-3. **Phases** (state machine):
+### How it works: plan, then track
+`planner.MotionPlanner` plans on a **scratch copy** of the simulation (it never disturbs the episode):
+* **IK** (`ik()`): damped least squares over the lift + the active arms' 5 joints (both arms solved together: they share the lift).
+  Targets are functions of the current tool axis, which expresses the 5-joint constraint "the heading follows the arm, keep the pitch and
+  the jaw roll" (`heading_frame()`).
+* **Collisions** (`collides()`): MuJoCo's own collision check of a configuration. Allowed: fingertips on the table/shelf, the fingers on the
+  object being grasped (≤ `grip_tol` penetration), pairs touching at the home pose. While carrying, the object is attached to the hand and
+  must clear everything else.
+* **Seeds** come from the env's reach cloud (both wrist half-turns for the stem/handle grasps: the wrist housing is not symmetric).
 
-| Phase | Goal | Moves on when |
+| Plan | What | |
 |---|---|---|
-| `SEED` | joint-space move to a sampled configuration near the pre-grasp pose | all joints within `seed_tol` or timeout |
-| `PRE` | go to pre-grasp pose with gripper open | position error < 1.5×`pos_tol` and axis error < `axis_tol`, or timeout |
-| `APPROACH` | move into the grasp pose | error < `pos_tol` or timeout |
-| `CLOSE` | close gripper(s) | ≥ `close_steps` and **every** active arm has finger+jaw contact (or 4× timeout) |
-| `LIFT` | rise `lift_height` | reached the height or timeout |
-| `TRANSPORT` | shift so the object is above the goal | xy error < `pos_tol` or timeout |
-| `LOWER` | descend until the object rests on the table | z error < 6 mm or timeout |
-| `RELEASE` | open gripper | `release_steps` elapsed |
-| `RETREAT` | back away | 25 steps |
-| `DONE` | hold, gripper open | — |
+| `plan_grasp()` | for each seed: the grasp pose, then a pre-grasp `pre_dist` away (back along the tool, diagonally, or from above), then a collision-free joint path from the current pose (direct, or via a fold at one lift height) | at episode start |
+| `plan_carry()` | object attached to the hand: straight **up with the lift** until it clears the table/shelf by `carry_clearance` (+6/12 cm if blocked), **across** along a straight line (dense IK, 1 cm steps), **down with the lift** onto the table. One arm: the object turns with the hand's heading and stays upright. Two arms: the dish turns with the hands' mean heading; each pinch may pivot about its closing axis | after the gripper closed |
+| `plan_retreat()` | open hand(s) back off horizontally (not along the tilted tool: that would lift the fingers into e.g. the glass bowl), then up | after release |
 
-   **Recovery:** if during `LIFT/TRANSPORT/LOWER` the grasp is lost (any active arm) for `regrasp_after` steps, it returns to `PRE`.
-   In bimanual episodes both hands follow the same phase, so they close, lift, move and release together.
-   **Timeouts** (`phase_timeout`) prevent deadlock: a stuck phase gives up and advances.
+`ScriptedExpert` then **tracks** the waypoints smoothly (it may carry food): each move follows its waypoints along straight joint-space
+lines with a **minimum-jerk** timing law (speed and acceleration start and end at zero; peak speed / acceleration bounded), inverting the
+env's EMA action smoothing so the joint targets land exactly. The gripper opens only to `planner.pregrasp_q` (the long jaw would
+otherwise swing ~90° out into the neighbours) and ramps at `gripper_speed`. Above the goal the carry is **re-planned from the measured
+object position** before going down, so tracking errors and slip in the grip don't end up in the placement.
+
+| Phase | Does | Moves on when |
+|---|---|---|
+| `plan` | `plan_grasp()` | a plan exists (else `fail`) |
+| `approach` | track to pre-grasp, then slowly into the grasp, gripper open | joints settled at the grasp pose |
+| `close` | close the gripper(s) | after `close_steps`: grasping → `plan_carry()` → `carry`; not grasping → release, retreat, re-plan (`max_attempts`) |
+| `carry` | track the carry path, gripper closed | arrived on the table + `place_settle_steps` (grasp lost before lowering → re-plan) |
+| `release` | open | `release_steps` |
+| `retreat` | `plan_retreat()` | done → `done` |
+| `done` / `fail` | hold still | — |
+
+`planner.why` holds the reason of the last failed plan (useful when tuning).
 
 ### API
 ```python
-from sysmic_rl.imitation.expert import ScriptedExpert, ExpertConfig
+from sysmic_rl.imitation.expert import ScriptedExpert, ExpertConfig, PHASE_NAMES
 expert = ScriptedExpert(ExpertConfig())
 obs, info = env.reset(seed=0); expert.reset()      # reset at every episode start!
 action = expert.act(env)                            # takes the ENV (privileged), returns a (13,) float32 action
+print(PHASE_NAMES[expert.phase], expert.planner.why)
 ```
 
-### `ExpertConfig` reference <a name="tuning-the-expert"></a>
+### `ExpertConfig` / `PlannerConfig` reference <a name="tuning-the-expert"></a>
 
-| Field | Default | If you see… | Try |
+| Field | Default | Meaning |
+|---|---|---|
+| `speed`, `approach_speed`, `carry_speed` | 1.0, 0.35, 0.6 | peak speed (fraction of the env's max): free moves / last move into the grasp / carrying |
+| `accel`, `carry_accel` | 0.06, 0.02 | peak acceleration (that unit per step): lower = gentler, slower |
+| `gripper_speed` | 0.5 | fraction of the env's max gripper speed |
+| `settle_tol`, `settle_timeout` | 0.03 rad, 60 | a move is finished when every joint is this close (lift: ÷10 m), or after this many steps |
+| `close_steps`, `release_steps`, `place_settle_steps` | 30, 15, 5 | gripper close / open time, pause on the table before opening |
+| `max_attempts`, `lost_steps` | 2, 8 | grasp retries; steps without grasp while carrying before re-planning |
+| `planner.pregrasp_q` | 1.25 | gripper angle while approaching / releasing (jaw ~2.6 cm from the finger at the grasp point) |
+| `planner.pre_dist`, `planner.approaches` | 0.06 m, (tool, mix, up) | pre-grasp stand-off and the directions tried |
+| `planner.n_seeds` | 40 | reach-cloud seeds tried |
+| `planner.carry_clearance`, `carry_path_tol`, `carry_goal_tol` | 0.04 m, 0.02 m, 0.012 m | carry height above table/shelf; IK error allowed along the path / above the goal |
+| `planner.grip_tol`, `tol`, `obj_tol` | 3 mm, 1 mm, 4 mm | penetration allowed: fingers↔grasped object, arm contacts, carried object↔table |
+
+> Grasp points live in `config.OBJECT_SPECS` and the pitches in `TaskConfig.*_pitch` (the env's grasp plan), not here.
+> The expert relies on the calibrated `ArmSpec` (grasp offset, tool and closing axes) and gripper angles — `uv run pytest -k gripper`
+> re-checks them against the robot model.
+
+### Current performance (700-step episodes, 16 per object, riser top 0.75 m)
+| arm joint torque limit | plate | bowl | glass |
 |---|---|---|---|
-| `pre_dist` | 0.07 m | gripper bumps the object while approaching | larger |
-| `lift_height` | 0.08 m | object clips other things when carried | larger |
-| `pos_tol` | 0.012 m | phases time out instead of finishing | larger (but grasps get sloppier) |
-| `axis_tol` | 0.25 rad | stuck in `PRE` | larger, or check `ArmSpec.tool_axis` |
-| `damping` | 0.05 | jerky, huge joint jumps near singularities | larger |
-| `pos_gain`, `rot_gain` | 0.3 | slow convergence / oscillation | up if slow, down if oscillating |
-| `rot_weight` | 0.15 | position OK but wrong orientation (up); position error large because orientation dominates (down) | tune; 1 rad of tilt ≈ `1/rot_weight` m of position error |
-| `seed_tol` | 0.06 rad | seed phase never finishes | larger |
-| `retreat_dist` | 0.04 m | gripper drags the object when backing away | larger |
-| `lift_col_scale` | 0.5 | lift joint wobbling / overused | smaller = uses lift less |
-| `close_steps` | 15 | gripper doesn't squeeze enough before lifting | larger |
-| `release_steps` | 12 | object dragged away on release | larger |
-| `phase_timeout` | 150 | — | the safety net; rarely changed |
-| `regrasp_after` | 6 | thrashing between phases | larger |
+| 3 N·m (as in `sysmic_v2.xml`) | 2/16 | 1/16 | 0/16 |
+| 11 N·m (experiment: `model.jnt_actfrcrange` raised in memory) | 9/16 | 10/16 | 0/16 |
 
-### Tuning the expert (practical loop)
-1. `uv run python -m sysmic_rl.training.evaluate --expert --episodes 5 --render` and **watch** one failure.
-2. Note the phase it was in when it failed (add a `print(PHASE_NAMES[expert.phase])` in your own loop).
-3. Fix the cause: unreachable target → geometry (`config.py`); wrong sign/offset → `ArmSpec`/gripper angles; contact trouble → `ExpertConfig`.
-4. Repeat; measure with 100 episodes. Object-specific failures usually mean grasp style/offset for that object.
-
-> Grasp points live in `config.OBJECT_SPECS` and the pitches in `TaskConfig.*_pitch` (the env's grasp plan), not in `ExpertConfig`.
-
-> The expert relies on the calibrated `ArmSpec` (grasp offset, tool and closing axes) and gripper angles — `uv run pytest -k gripper` re-checks them against the robot model.
-
----
+**Main limit: the arms cannot hold themselves out towards the table.** The model's arm links are heavy (≈3.5 kg per arm) but every arm
+joint is clamped to ±3 N·m (`actuatorfrcrange`, while the actuators' own `forcerange` is ±11). Holding the arm out over the table needs
+4–5 N·m at the shoulder (and ~3 at the 30°-tilted pan joint) even without a load, so the hands sag by several cm. Either the joint limit
+or the link masses in the robot model have to change for reliable demos.
+Other limits: about a third of the grasps find no collision-free plan (the fixed finger + wrist housing collide as one convex hull,
+next to the tall glass / the lift carriage); the glass, pinched on its thin stem, slips in the grip while carried and tips over when
+placed or released. Smoothness while carrying (11 N·m runs): hand acceleration median 0.2, p95 1.8 m/s².
 
 ## `dataset.py` — demonstration storage
 
@@ -109,7 +116,7 @@ action = expert.act(env)                            # takes the ENV (privileged)
 ```
 demos.h5
 ├── ep_00000/
-│   ├── obs             (T+1, 103) float32   observation before every step + the final one
+│   ├── obs             (T+1, 101) float32   observation before every step + the final one
 │   ├── actions         (T, 13)             what was EXECUTED (may include noise)
 │   ├── expert_actions  (T, 13)             what the expert WANTED (clean labels)
 │   ├── rewards         (T,)
