@@ -1,18 +1,13 @@
 """Behaviour-cloning pre-training of an SB3 SAC actor.
 
 The BC policy *is* the SAC actor (deterministic head tanh(mu)), so no weight copying is needed
-and RL fine-tuning starts from the cloned behaviour.
-
-  uv run python -m sysmic_rl.imitation.bc --demos data/demos.h5 --out runs/bc
+and RL fine-tuning starts from the cloned behaviour. Needs torch, nothing from sysmic_rl.training; the command line
+that builds the SAC model and runs this is `python -m sysmic_rl.training.pretrain_bc`.
 """
 from __future__ import annotations
 
-import argparse
-
 import numpy as np
 import torch as th
-
-from sysmic_rl.imitation.dataset import load_demos
 
 
 def pretrain_actor(model, obs, labels, epochs=100, batch_size=512, lr=3e-4, val_frac=0.1,
@@ -50,27 +45,3 @@ def pretrain_actor(model, obs, labels, epochs=100, batch_size=512, lr=3e-4, val_
     actor.eval()
     return {"val_mse": best[0]}
 
-
-if __name__ == "__main__":
-    from sysmic_rl.env import SysmicBotConfig
-    from sysmic_rl.training.common import build_sac, make_vec_env
-
-    p = argparse.ArgumentParser()
-    p.add_argument("--demos", nargs="+", required=True)
-    p.add_argument("--out", default="runs/bc")
-    p.add_argument("--epochs", type=int, default=100)
-    p.add_argument("--device", default="auto")
-    p.add_argument("--scene-xml", default=None)
-    a = p.parse_args()
-    cfg = SysmicBotConfig()
-    if a.scene_xml:
-        cfg.scene.scene_xml = a.scene_xml
-    env = make_vec_env(cfg)
-    model = build_sac(env, a.out, device=a.device)
-    parts = [load_demos(f)[0] for f in a.demos]
-    obs = np.concatenate([d["obs"] for d in parts])
-    lab = np.concatenate([d["expert_actions"] for d in parts])
-    print(f"BC on {len(obs)} transitions")
-    pretrain_actor(model, obs, lab, epochs=a.epochs)
-    model.save(f"{a.out}/bc_sac.zip")
-    print(f"saved {a.out}/bc_sac.zip  -> evaluate with: python -m sysmic_rl.training.evaluate --model {a.out}/bc_sac.zip")

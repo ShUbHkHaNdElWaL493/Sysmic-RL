@@ -19,9 +19,10 @@ def make_vec_env(cfg: SysmicBotConfig | None = None, seed: int = 0):
     return DummyVecEnv([_thunk])
 
 
-def build_sac(env, log_dir: str, device="auto", ent_init=0.01, lr=3e-4, net=(256, 256)) -> SAC:
+def build_sac(env, log_dir: str, device="auto", ent_init=0.01, lr=3e-4, net=(256, 256), buffer_size=1_000_000) -> SAC:
+    """SAC for the Sysmic env. buffer_size: 1 M transitions take ~0.9 GB (106-D observations, stored twice)."""
     model = SAC(
-        "MlpPolicy", env, learning_rate=lr, buffer_size=1_000_000, learning_starts=0, batch_size=256,
+        "MlpPolicy", env, learning_rate=lr, buffer_size=buffer_size, learning_starts=0, batch_size=256,
         tau=0.005, gamma=0.99, train_freq=1, gradient_steps=1, ent_coef=f"auto_{ent_init}",
         policy_kwargs=dict(net_arch=dict(pi=list(net), qf=list(net))), device=device, verbose=1,
     )

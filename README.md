@@ -37,7 +37,7 @@ RL from scratch is slow: the robot must stumble into a successful grasp before i
 | **Policy (actor) / critic** | network obs → action / network estimating future reward (training only) | SB3 SAC `model.actor` / `model.critic` |
 | **Replay buffer, off-policy** | SAC learns from stored transitions, including demos | `training/train_sac.py` |
 | **Entropy** | SAC keeps actions slightly random to explore | `ent_coef` in `training/common.py` |
-| **Behaviour cloning / DAgger** | supervised copy of the expert / the policy drives, the expert labels | `imitation/bc.py` / `collect.py --policy` |
+| **Behaviour cloning / DAgger** | supervised copy of the expert / the policy drives, the expert labels | `imitation/bc.py` (+ `training/pretrain_bc.py`) / `collect.py --policy` |
 | **Domain randomisation** | random friction, mass and poses against overfitting | `TaskConfig.randomize_physics`, `reset()` |
 
 ## 3. Package map
@@ -52,23 +52,25 @@ src/sysmic_rl/
 │   ├── planner.py, expert.py  scripted privileged expert (motion planning + tracking)
 │   ├── dataset.py           HDF5 demonstrations
 │   ├── collect.py           expert (or DAgger) rollouts → demos
-│   └── bc.py                supervised pre-training of the SAC actor
+│   └── bc.py                pretrain_actor(): supervised pre-training of an SAC actor
 └── training/                THE LEARNER (stable-baselines3 / torch)
     ├── common.py            env factory + SAC constructor
+    ├── pretrain_bc.py       behaviour cloning CLI → bc_sac.zip
     ├── train_sac.py         demo-seeded SAC fine-tuning
     └── evaluate.py          success rate of any policy (or the expert)
 
 tests/test_mjcf.py           MJCF checks (robot + scene XML); also opens a model in the viewer
 tests/test_env.py            env package tests
 tests/test_imitation.py      imitation package tests
+tests/test_training.py       training package tests
 tests/conftest.py            shared fixtures (one env per session)
 mjcf/sysmic_v2.xml           the robot — never edited by the code
 mjcf/sysmic_v2_scene.xml     the scene: the robot + shelf riser + table + goal marker + 4 utensils (generated blocks)
 mjcf/meshes/utensils/        utensil visual meshes (generated)
 ```
 
-Dependencies point one way: `env` ← `imitation` ← `training`. `env` needs only MuJoCo / Gymnasium / NumPy; `bc.py` and `training`
-need torch and SB3. Never import `training` from `env`.
+Dependencies point one way: `env` ← `imitation` ← `training`. `env` needs only MuJoCo / Gymnasium / NumPy; `imitation/bc.py` needs
+torch; `training` needs torch and SB3. Neither `env` nor `imitation` imports `training`.
 
 ## 4. One environment step
 
@@ -104,7 +106,7 @@ Each stage: command → output → how to know it worked. Later stages hide earl
 uv add stable-baselines3 h5py tensorboard && uv add --dev pytest
 PYTHONPATH= uv run pytest          # PYTHONPATH= keeps ROS pytest plugins out
 ```
-**Success:** `46 passed` (~2 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
+**Success:** `51 passed` (~3 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
 
 **1 — look at it**
 ```bash
@@ -127,7 +129,7 @@ uv run python -m sysmic_rl.imitation.collect --episodes 300 --noise 0.1 --out da
 
 **4 — behaviour cloning**
 ```bash
-uv run python -m sysmic_rl.imitation.bc --demos data/demos.h5 --out runs/bc
+uv run python -m sysmic_rl.training.pretrain_bc --demos data/demos.h5 --out runs/bc
 uv run python -m sysmic_rl.training.evaluate --model runs/bc/bc_sac.zip --episodes 100
 ```
 **Success:** `val_mse` decreases and plateaus; the clone works but below the expert (DAgger closes the gap).
@@ -135,7 +137,7 @@ uv run python -m sysmic_rl.training.evaluate --model runs/bc/bc_sac.zip --episod
 **5 — DAgger (recommended, 2–3 rounds, lower `--beta` each round)**
 ```bash
 uv run python -m sysmic_rl.imitation.collect --episodes 100 --policy runs/bc/bc_sac.zip --beta 0.3 --out data/dagger1.h5
-uv run python -m sysmic_rl.imitation.bc --demos data/demos.h5 data/dagger1.h5 --out runs/bc2
+uv run python -m sysmic_rl.training.pretrain_bc --demos data/demos.h5 data/dagger1.h5 --out runs/bc2
 ```
 
 **6 — RL fine-tuning**
@@ -155,7 +157,7 @@ uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --e
 | Path | Created by | Contents |
 |---|---|---|
 | `data/*.h5` | `collect.py` | demonstrations |
-| `runs/bc*/bc_sac.zip` | `bc.py` | BC-pretrained SAC model |
+| `runs/bc*/bc_sac.zip` | `pretrain_bc.py` | BC-pretrained SAC model |
 | `runs/sac/` | `train_sac.py` | TensorBoard logs, checkpoints, `best_model.zip` |
 
 **Compatibility:** demos and models are only valid for the code that made them. Demos store 106-D observations, rewards and actions:
@@ -169,6 +171,8 @@ input / output sizes: a different observation size or network means retraining.
 | MJCF | robot + scene XML: well-formed, robot unchanged, matches `ARMS` / `SceneConfig` / the generator, utensils settle | `PYTHONPATH= uv run pytest tests/test_mjcf.py` (8 tests, ~2 s) |
 | Env | Gym API, rendering, torque overrides, gripper calibration, shelf / table / grasp geometry, episode rules | `PYTHONPATH= uv run pytest tests/test_env.py` (25 tests) |
 | Imitation | planner paths, min-jerk tracking, one full successful episode per utensil, dataset / collect / DAgger, BC | `PYTHONPATH= uv run pytest tests/test_imitation.py` (13 tests) |
+| Training | SAC setup, demo pre-fill, critic warm-up (actor + temperature frozen), actor-only loading, short learn + evaluate | `PYTHONPATH= uv run pytest tests/test_training.py` (5 tests) |
+| Pipeline smoke run | collect → `pretrain_bc` → `train_sac` → `evaluate` at toy size | [training §Testing strategy](src/sysmic_rl/training/README.md#testing-strategy) |
 | Workspace gate | every utensil gets a reachable shelf spot and goal, no spawn overlaps (part of test_env) | `PYTHONPATH= uv run pytest -k workspace` |
 | Expert benchmark | the acceptance test for env + expert: ≥ 75 % per object | `evaluate --expert --episodes 200` |
 | Learned policies | BC / SAC success | `evaluate --model …` |
@@ -205,6 +209,7 @@ Details: [env §Testing strategy](src/sysmic_rl/env/README.md#testing-strategy),
 
 * The env and the scripted expert are tested on the real scene; the expert succeeds in 78 % of episodes (plate 80 %, bowl 78 %,
   tumbler 78 %, ramekin 74 %) with the torque overrides. Remaining failures are mostly grasps or carries the planner cannot find.
-* BC pre-training (`pretrain_actor`) is tested; the `bc.py` CLI, `train_sac.py` and `common.py` were not run end to end — expect small fixes.
+* The training scripts are tested and the whole pipeline runs end to end at toy size (~110 env steps/s during SAC: 1 M steps ≈ 2.5 h);
+  no full-length BC / RL training has been run yet, so learned-policy success rates are still unknown.
 * State-based observations (perfect object pose); vision would be a later distillation step.
 * One environment per training run; fixed base (the wheels are not used).

@@ -8,7 +8,7 @@ imitation/
 ├── expert.py    scripted privileged expert: tracks the plans with a phase state machine
 ├── dataset.py   save / load demonstrations (HDF5)
 ├── collect.py   run the expert (optionally mixed with a policy = DAgger) and record a dataset
-└── bc.py        behaviour cloning: supervised training of the SAC actor on a dataset
+└── bc.py        behaviour cloning: pretrain_actor() trains an SAC actor on a dataset (CLI: training/pretrain_bc.py)
 ```
 
 RL from scratch must discover *by luck* that closing the gripper on a rim and lifting pays off; imitation gives it a head start.
@@ -144,12 +144,12 @@ when the policy drives. Prints the running success rate and a per-object summary
 
 ## `bc.py` — behaviour cloning
 
-```bash
-uv run python -m sysmic_rl.imitation.bc --demos data/demos.h5 data/dagger1.h5 --out runs/bc --epochs 100   # [--device cuda]
-```
+`pretrain_actor(model, obs, labels, epochs=100, ...)` needs torch only. The command line that builds the SAC model, loads the demos
+and saves the result is `python -m sysmic_rl.training.pretrain_bc` (see the training README).
+
 `pretrain_actor()` trains **the SAC actor itself** on `MSE(tanh(mean(obs)), expert_action)` (the deterministic SAC action), pulls
 `log_std` towards −2 so SAC's exploration does not drown the clone, holds out 10 % for validation (best checkpoint kept), Adam + cosine
-decay. The critic stays random (trained in `train_sac.py`). Writes `runs/bc/bc_sac.zip`.
+decay. The critic stays random (trained in `train_sac.py`, which loads only the actor).
 
 | Problem | Cause | Fix |
 |---|---|---|
@@ -191,5 +191,5 @@ and accept it only if it holds on both; this is how the riser, torque and offset
 `carry` + tipped = object lost in the grip, `done` without success = placement off.
 
 **4. Learning pipeline** — BC: `val_mse` falls and plateaus, then `evaluate --model runs/bc/bc_sac.zip` (expect below the expert);
-DAgger: success should rise each round. Only `pretrain_actor()` is tested automatically; the `bc.py` command line, `training/` and
-SAC fine-tuning have not been run end to end.
+DAgger: success should rise each round. The training side (BC command line, SAC fine-tuning) is tested in `tests/test_training.py`
+and by the CLI smoke run in the training README.
