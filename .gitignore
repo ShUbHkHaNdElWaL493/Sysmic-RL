@@ -1,4 +1,6 @@
 .vscode
+*.pycdata/
 __pycache__
 log
-*.pyc
+data
+runs

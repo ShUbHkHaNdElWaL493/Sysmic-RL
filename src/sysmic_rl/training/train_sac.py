@@ -59,14 +59,11 @@ def critic_warmup(model, steps, batch_size=256):
                 del model.ent_coef_tensor
 
 
-def load_actor(model, path, ent_init=0.01):
-    """Copy only the actor from a SAC zip (e.g. runs/bc/bc_sac.zip) into model; critic stays fresh and the
-    temperature restarts at ent_init."""
+def load_actor(model, path):
+    """Copy only the actor from a SAC zip (e.g. runs/bc/bc_sac.zip) into model; the critic and the temperature stay
+    the model's own (an auto temperature is not carried over from the checkpoint)."""
     src = SAC.load(path, device=model.device)
     model.actor.load_state_dict(src.actor.state_dict())
-    if getattr(model, "log_ent_coef", None) is not None:
-        with th.no_grad():
-            model.log_ent_coef.fill_(float(np.log(ent_init)))
 
 
 if __name__ == "__main__":
@@ -77,6 +74,10 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=int, default=1_000_000)
     ap.add_argument("--warmup", type=int, default=20_000, help="critic-only gradient steps")
     ap.add_argument("--buffer", type=int, default=1_000_000, help="replay buffer size (1 M ~ 0.9 GB)")
+    ap.add_argument("--ent-coef", default="0.01", help="fixed temperature (float) or auto_<init> (tuned)")
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--critic", default="masked_ln", choices=["masked_ln", "mlp"], help="critic network (see policies.py)")
+    ap.add_argument("--target-entropy", default="auto", help='entropy target for an auto temperature (float or "auto")')
     ap.add_argument("--device", default="auto")
     ap.add_argument("--scene-xml", default=None)
     a = ap.parse_args()
@@ -85,7 +86,10 @@ if __name__ == "__main__":
     if a.scene_xml:
         cfg.scene.scene_xml = a.scene_xml
     env, eval_env = make_vec_env(cfg, 0), make_vec_env(cfg, 10_000)
-    model = build_sac(env, a.out, device=a.device, buffer_size=a.buffer)
+    ent = a.ent_coef if a.ent_coef.startswith("auto") else float(a.ent_coef)
+    tgt = a.target_entropy if a.target_entropy == "auto" else float(a.target_entropy)
+    model = build_sac(env, a.out, device=a.device, ent_coef=ent, target_entropy=tgt, buffer_size=a.buffer, lr=a.lr,
+                      critic=a.critic)
     if a.init:
         load_actor(model, a.init)
         print(f"actor initialised from {a.init}")
