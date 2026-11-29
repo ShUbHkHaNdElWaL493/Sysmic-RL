@@ -1,6 +1,7 @@
 """Collect demonstrations with the scripted expert, optionally DAgger-style.
 
   uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.7 --seed 71 --out data/demos_s71.h5   (0.5-0.7 works best)
+  uv run python -m sysmic_rl.imitation.collect --episodes 50 --object plate --seed 151 --out data/plate_s151.h5   (one utensil)
   # DAgger round (policy drives with prob. 1-beta, expert labels every state):
   uv run python -m sysmic_rl.imitation.collect --episodes 100 --policy runs/bc/bc_sac.zip --beta 0.3 --out data/dagger1.h5
 """
@@ -17,7 +18,8 @@ from sysmic_rl.imitation.expert import ExpertConfig, ScriptedExpert
 from sysmic_rl.env import SysmicBotConfig, SysmicBotEnv
 
 
-def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0, keep_failures=None, log=print):
+def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0, keep_failures=None, object_name=None,
+            log=print):
     cfg = cfg or SysmicBotConfig()
     env = SysmicBotEnv(cfg)
     expert = ScriptedExpert(ExpertConfig())
@@ -27,7 +29,7 @@ def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0,
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     with DemoWriter(out, reward_config=cfg.reward) as w:
         for ep in range(n_episodes):
-            obs, info = env.reset(seed=seed * 100003 + ep)
+            obs, info = env.reset(seed=seed * 100003 + ep, options={"object": object_name} if object_name else None)
             expert.reset()
             O, A, E, R, T, U, P = [obs], [], [], [], [], [], []
             done = False
@@ -45,7 +47,9 @@ def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0,
             stats["success" if ok else "fail"] += 1
             per_obj[(info["object"], ok)] += 1
             if ok or keep_failures:
-                w.write_episode(O, A, E, R, T, U, phases=P, reset_seed=seed * 100003 + ep, success=ok, object=info["object"], arm=info["arm"])
+                extra = {"reset_object": object_name} if object_name else {}     # replay needs the same reset options
+                w.write_episode(O, A, E, R, T, U, phases=P, reset_seed=seed * 100003 + ep, success=ok,
+                                object=info["object"], arm=info["arm"], **extra)
             if (ep + 1) % 10 == 0:
                 log(f"[{ep + 1}/{n_episodes}] expert success rate {stats['success'] / (ep + 1):.2f}")
     env.close()
@@ -65,6 +69,7 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--policy", default=None, help="SB3 SAC zip for DAgger rollouts")
     p.add_argument("--beta", type=float, default=1.0, help="prob. expert drives each step (DAgger mix)")
+    p.add_argument("--object", default=None, help="force this utensil every episode (e.g. plate: always both arms)")
     p.add_argument("--scene-xml", default=None)
     a = p.parse_args()
     cfg = SysmicBotConfig()
@@ -74,4 +79,4 @@ if __name__ == "__main__":
     if a.policy:
         from stable_baselines3 import SAC
         pol = SAC.load(a.policy, device="cpu")
-    collect(a.episodes, a.out, cfg, a.noise, a.seed, pol, a.beta)
+    collect(a.episodes, a.out, cfg, a.noise, a.seed, pol, a.beta, object_name=a.object)

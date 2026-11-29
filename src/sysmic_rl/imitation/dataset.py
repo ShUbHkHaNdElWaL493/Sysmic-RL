@@ -74,6 +74,21 @@ def load_demos(path, successful_only=True, max_episodes=None, drop_phases=None):
     return {k: np.concatenate(v) for k, v in out.items()}, used
 
 
+def load_many(paths, log=print, **kw):
+    """load_demos() for several files; a file without usable episodes (e.g. a collect run where every episode failed:
+    plain mode stores successes only) is skipped with a warning instead of aborting. Raises only if all are empty."""
+    parts = []
+    for p in paths:
+        try:
+            parts.append(load_demos(p, **kw)[0])
+        except ValueError as e:
+            if log:
+                log(f"skipped: {e}")
+    if not parts:
+        raise ValueError(f"no usable episodes in any of {len(paths)} demo file(s)")
+    return parts
+
+
 def reward_config_of(path):
     """The RewardConfig fields (dict) a demo file's rewards were computed with, or None if it was not recorded."""
     with h5py.File(path, "r") as f:
@@ -98,7 +113,8 @@ def relabel_rewards(path, env):
             g = f[name]
             obs0, acts = g["obs"][0], g["actions"][:]
             if "reset_seed" in g.attrs:
-                env.reset(seed=int(g.attrs["reset_seed"]))
+                opts = {"object": str(g.attrs["reset_object"])} if "reset_object" in g.attrs else None
+                env.reset(seed=int(g.attrs["reset_seed"]), options=opts)
             else:
                 if file_seed is None:
                     raise ValueError(f"{path}: no reset_seed attribute and no _s<seed> in the file name")

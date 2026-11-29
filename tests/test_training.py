@@ -185,17 +185,80 @@ def test_bc_term_pulls_the_actor_to_the_demos(env, demos, tmp_path):
 
 
 def test_best_success_callback_saves_named_models(cfg, tmp_path):
-    """Each new best eval success rate is saved as models/sysmic_rl_<timesteps>_<success %>.zip (+ best_model.zip)."""
+    """Each new best is saved flat as models/sysmic_rl_<offset + steps>_<success %>.zip (+ best_model.zip), and
+    models/ is pruned to the top `keep` by score."""
     import copy
     from sysmic_rl.training.train_sac import BestSuccessCallback
     c = copy.deepcopy(cfg)
     c.task.max_episode_steps = 20                                       # short eval episodes (no success possible)
     env, eval_env = make_vec_env(c, 0), make_vec_env(c, 1)
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "sysmic_rl_100_0.zip").touch()                            # an older, weaker model: pruned
     model = _sac(env, tmp_path)
-    cb = BestSuccessCallback(eval_env, str(tmp_path / "out"), models_dir=str(tmp_path / "models"), eval_freq=40,
-                             n_eval_episodes=1, deterministic=True, verbose=0)
+    cb = BestSuccessCallback(eval_env, str(tmp_path / "out"), models_dir=str(models), step_offset=1000, keep=1,
+                             eval_freq=40, n_eval_episodes=1, deterministic=True, verbose=0)
     model.learn(80, callback=cb)
-    assert (tmp_path / "models" / "sysmic_rl_40_0.zip").exists()        # the first eval is always a new best
     # at 80 steps success ties at 0 %; it is a new best only if the mean return is higher
-    assert cb.best_path in {str(tmp_path / "models" / f"sysmic_rl_{t}_0.zip") for t in (40, 80)}
+    assert cb.best_path in {str(models / f"sysmic_rl_{t}_0.zip") for t in (1040, 1080)}
+    assert sorted(p.name for p in models.iterdir()) == [cb.best_path.split("/")[-1]]   # keep=1: only the best stays
     assert (tmp_path / "out" / "best_model.zip").exists() and cb.best_success == 0.0
+
+
+def test_model_score_and_ranking(tmp_path):
+    """Score = w x success + (1 - w) x steps / max steps; only flat sysmic_rl_<steps>_<succ>.zip files count."""
+    from sysmic_rl.training.train_sac import find_best_models, model_score
+    assert model_score(40, 320_000, 320_000) == pytest.approx(0.8 * 0.40 + 0.2)
+    assert model_score(35, 140_000, 320_000) == pytest.approx(0.8 * 0.35 + 0.2 * 140 / 320)
+    for name in ["sysmic_rl_80000_35.zip", "sysmic_rl_140000_35.zip", "sysmic_rl_320000_40.zip", "sysmic_rl_80000_50.zip",
+                 "sub/sysmic_rl_900000_90.zip", "final.zip", "other_10_20.zip"]:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).touch()
+    names = [p.split("/")[-1] for p, *_ in find_best_models(tmp_path)]  # subfolder and foreign names ignored
+    assert names == ["sysmic_rl_320000_40.zip", "sysmic_rl_80000_50.zip", "sysmic_rl_140000_35.zip",
+                     "sysmic_rl_80000_35.zip"]
+    by_success = [p.split("/")[-1] for p, *_ in find_best_models(tmp_path, k=2, w=1.0)]
+    assert by_success == ["sysmic_rl_80000_50.zip", "sysmic_rl_320000_40.zip"]
+    assert find_best_models(tmp_path / "missing") == []
+
+
+def test_prune_models_keeps_the_top_by_score(tmp_path):
+    from sysmic_rl.training.train_sac import find_best_models, prune_models
+    for st, sc in [(20_000, 15), (40_000, 25), (60_000, 25), (80_000, 35), (140_000, 35), (320_000, 40)]:
+        (tmp_path / f"sysmic_rl_{st}_{sc}.zip").touch()
+    (tmp_path / "notes.txt").touch()
+    removed = prune_models(tmp_path, keep=3, log=None)
+    assert sorted(removed) == ["sysmic_rl_20000_15.zip", "sysmic_rl_40000_25.zip", "sysmic_rl_60000_25.zip"]
+    assert len(find_best_models(tmp_path)) == 3 and (tmp_path / "notes.txt").exists()
+
+
+def test_load_full_copies_actor_and_critic(env, demos, tmp_path):
+    from sysmic_rl.training.train_sac import load_full
+    src = _sac(env, tmp_path / "src")
+    prefill_buffer(src, demos)
+    src.train(gradient_steps=50, batch_size=64)                         # make it differ from a fresh model
+    src.save(tmp_path / "src.zip")
+    dst = _sac(env, tmp_path / "dst")
+    load_full(dst, str(tmp_path / "src.zip"))
+    o, a = th.as_tensor(demos["obs"][:32]), th.as_tensor(demos["actions"][:32])
+    with th.no_grad():
+        assert th.allclose(src.actor(o, deterministic=True), dst.actor(o, deterministic=True))
+        for q_s, q_d in zip(src.critic(o, a), dst.critic(o, a)):
+            assert th.allclose(q_s, q_d)
+        for q_s, q_d in zip(src.critic_target(o, a), dst.critic_target(o, a)):
+            assert th.allclose(q_s, q_d)
+
+
+def test_pick_best_model_by_score_or_verified(cfg, env, tmp_path, capsys):
+    """By score from the names; with verify_episodes, evaluates the candidates (2 short episodes, worker processes)."""
+    import copy
+    from sysmic_rl.training.train_sac import pick_best_model
+    c = copy.deepcopy(cfg)
+    c.task.max_episode_steps = 15
+    c.scene.reach_samples = 3000
+    for i, name in enumerate(("sysmic_rl_100_10.zip", "sysmic_rl_200_20.zip")):
+        _sac(env, tmp_path / f"log{i}").save(tmp_path / name)
+    assert pick_best_model(tmp_path) == str(tmp_path / "sysmic_rl_200_20.zip")          # score only: instant
+    best = pick_best_model(tmp_path, verify_episodes=2, k=2, cfg=c)
+    assert best in {str(tmp_path / "sysmic_rl_100_10.zip"), str(tmp_path / "sysmic_rl_200_20.zip")}
+    assert "verified (2 ep)" in capsys.readouterr().out

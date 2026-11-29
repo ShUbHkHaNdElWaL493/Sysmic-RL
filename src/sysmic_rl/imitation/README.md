@@ -131,6 +131,8 @@ demos.h5
 * `load_demos(path, successful_only=True, max_episodes=None, drop_phases=None)` → `(flat arrays, n_episodes)` with `obs, next_obs,
   actions, expert_actions, rewards, terminated, truncated, phases` (−1 where the file has none). `drop_phases=(DONE, FAIL)` leaves out
   the expert's "hold still" labels (used for DAgger files).
+* `load_many(paths, **kw)`: `load_demos` over several files, skipping files without usable episodes (a collect run where every
+  episode failed stores none) with a warning; used by `pretrain_bc` and `train_sac`.
 * `relabel_rewards(path, env)`, `rewrite_rewards(path, env)`, `rewards_match(path, reward_config)`: recompute rewards by exact
   replay for another reward; `uv run python -m sysmic_rl.imitation.dataset --relabel <files>` rewrites files for the current one.
 * Changing the observation (utensils, cues) invalidates old files: their `obs` width no longer matches the env. A reward change
@@ -147,6 +149,7 @@ uv run python -m sysmic_rl.imitation.collect --episodes 100 --policy runs/bc/bc_
 |---|---|
 | `--episodes`, `--out`, `--seed`, `--scene-xml` | episodes attempted; output file; base seed; scene override |
 | `--noise` | std of Gaussian noise on the **executed** action (labels stay clean): shows BC off-course states with their correction. Default 0.5; **0.5–0.7 works best** (0.1 gave 0 % BC success) (see [Results](#bc-results)); 1.0 leaves too few successful episodes |
+| `--object` | force one utensil every episode (e.g. `plate`, always both arms); recorded per episode so replays reproduce it |
 | `--policy`, `--beta` | DAgger: SB3 SAC zip; probability that the expert drives a step |
 
 Plain mode keeps only successful episodes; DAgger mode keeps all. The expert runs every step, also when the policy drives, and its
@@ -180,13 +183,14 @@ decay. The critic stays random (trained in `train_sac.py`, which loads only the 
 | noise 0.5, old expert (+ 3 DAgger rounds) | — | 1 | 0 % | grasps 87 % → DAgger lowered it every round (33, 23, 13 %), with or without the hold-still labels |
 | noise 0.7, fixed expert | — | 1 | 0.5 % | 53 % reach the goal, never release |
 | noise 0.7, fixed expert | ✓ | 1 / 30 / 100 | 0 / 10.5 / 7 % | weight teaches release, cues tell when |
-| **noise 0.5 + 0.7, fixed expert** | ✓ | **30** | **20 %** | tumbler 41 %, ramekin 18 %, bowl 14 %, plate (both arms) 0 % |
+| noise 0.5 + 0.7, fixed expert (427 episodes) | ✓ | 30 | 20 % | tumbler 41 %, ramekin 18 %, bowl 14 %, plate (both arms) 0 % |
+| **4.2× demos: + 32 × 50 noise 0.5 / 0.7 and 16 × 50 plate-only (≈ 1 800 episodes, ≈ 530 plate)** | ✓ | **30** | **29 %** | ramekin 46 %, bowl 40 %, tumbler 17 %, **plate 12 %**; right arm 55 %, left arm 10 % |
 
 ---
 
 ## Testing strategy
 
-**1. Unit and integration checks** (`tests/test_imitation.py`, 16 tests, part of `PYTHONPATH= uv run pytest`, ~1–2 min; shared env from `conftest.py`):
+**1. Unit and integration checks** (`tests/test_imitation.py`, 18 tests, part of `PYTHONPATH= uv run pytest`, ~1–2 min; shared env from `conftest.py`):
 
 | Test | Checks |
 |---|---|
@@ -199,6 +203,8 @@ decay. The critic stays random (trained in `train_sac.py`, which loads only the 
 | `test_dataset_roundtrip_and_filter` | `DemoWriter` → `load_demos`: `next_obs` alignment, labels vs executed actions, the `successful_only` filter, `max_episodes` |
 | `test_dataset_phases_drop_hold_still_steps` | `phases` written and returned; `drop_phases` removes those steps and keeps obs / next_obs aligned |
 | `test_collect_and_load` | `collect()` of 2 expert episodes → HDF5: observation width equals the env's, array lengths agree |
+| `test_load_many_skips_empty_files` | a demo file without stored episodes is skipped with a warning (not fatal); all empty raises |
+| `test_collect_forced_object_and_replay` | `collect(object_name="plate")`: every episode is the plate with both arms, recorded so the reward replay reproduces it |
 | `test_collect_dagger_mode_keeps_failures` | DAgger mode (stub policy, `beta=0`): failed episodes kept, the policy's actions executed, the expert's actions and phases stored |
 | `test_bc_pretrain_reduces_val_mse` | `pretrain_actor()` on a small SB3 SAC actor and one collected episode: the validation MSE drops |
 | `test_bc_weights_pull_the_weighted_entries` | a large per-entry weight makes BC fit a rare label it otherwise ignores |

@@ -66,7 +66,7 @@ with the model.
 ## `pretrain_bc.py` — behaviour cloning
 
 ```bash
-uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 --out runs/bc --device cuda
+uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_*.h5 --out runs/bc --device cuda
 ```
 Builds a fresh SAC model, trains its actor with `imitation.bc.pretrain_actor()` and saves `runs/bc/bc_sac.zip`.
 
@@ -82,27 +82,35 @@ Builds a fresh SAC model, trains its actor with `imitation.bc.pretrain_actor()` 
 ## `train_sac.py` — demo-seeded fine-tuning
 
 ```bash
-uv run python -m sysmic_rl.training.train_sac --init runs/bc/bc_sac.zip --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 \
-    --out runs/sac --steps 500000            # defaults: BC term 1.0 -> 0.1 over steps/2, gripper weight 30, success bonus 1000
+uv run python -m sysmic_rl.training.train_sac --init runs/bc/bc_sac.zip --demos data/fx_*.h5 --buffer 2000000 \
+    --out runs/sac --steps 500000            # defaults: BC term 1.0 (constant), gripper weight 30, success bonus 1000
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--demos` | none | demo files put into the replay buffer (all episodes, failures included) |
-| `--init` | none | BC checkpoint: its **actor only** is loaded (without it: RL from scratch) |
+| `--init` | none | a SAC zip to start from (BC checkpoint or SAC model), or `best` = the best model in `--models-dir` by score (without it: RL from scratch) |
+| `--init-mode` | `actor` | `actor`: copy the actor only (BC checkpoints; their critic is untrained); `full`: actor + critics (continue a SAC model) |
+| `--score-weight` | 0.8 | model score = w × success rate + (1 − w) × training amount (steps ÷ the most-trained model's), for `--init best` and pruning |
+| `--keep-models` | 5 | models kept in `--models-dir`: the top by score, the rest deleted after every save (0 = keep all) |
+| `--verify-episodes`, `--best-k` | 0, 3 | `--init best`: also evaluate the top k over this many episodes and take the verified best (0 = score only) |
+| `--prune-only` | — | print the ranking of `--models-dir`, prune it, exit |
+| `--eval-freq`, `--eval-episodes` | 20 000, 20 | steps between evaluations (each may save a best model); episodes per evaluation |
 | `--steps`, `--warmup`, `--buffer` | 1 M, 20 000, 1 M | online steps; critic-only gradient steps after the pre-fill (0 = skip); buffer size |
 | `--ent-coef`, `--target-entropy` | 0.01, auto | fixed temperature, or `auto_<init>` with a target |
 | `--lr`, `--critic` | 3e-4, masked_ln | |
-| `--bc-weight`, `--bc-final`, `--bc-decay` | 1.0, 0.1, steps/2 | BC term in the actor loss (needs `--demos`; `--bc-weight 0` = plain SAC, which destroyed the BC policy) |
+| `--bc-weight`, `--bc-final`, `--bc-decay` | 1.0, = bc-weight (no decay), steps/2 | BC term in the actor loss (needs `--demos`; `--bc-weight 0` = plain SAC, which destroyed the BC policy) |
 | `--grip-weight` | 30 | gripper weight inside the BC term (as in `pretrain_bc`) |
 | `--no-q-clip` | off | do not clip the critic target |
 | `--success-bonus`, `--no-hold-pay` | 1000 (config default), off | reward variants (see the env README: with a small bonus, holding a placed object pays more than releasing) |
-| `--models-dir` | `models` | every new best model is saved here as `sysmic_rl_<timesteps>_<success %>.zip` |
+| `--models-dir` | `models` | flat folder of saved models, `sysmic_rl_<training steps>_<success %>.zip` (no subfolders) |
 | `--out`, `--device`, `--scene-xml` | `runs/sac`, auto, — | |
 
 Order of operations:
 1. Build the agent (`SACBC`), a training env and an eval env (different seeds), both with the chosen reward; set the target clip.
-2. **`load_actor()`** copies the actor from `--init`; the critic stays freshly initialised, the temperature is the model's own.
+2. `--init best` picks a model by score (below). **`load_actor()`** (`--init-mode actor`) copies the actor; the critic stays
+   freshly initialised. **`load_full()`** (`--init-mode full`) copies actor + critics + target critics, to continue a SAC model.
+   The temperature, optimizers and buffer are always the new run's.
 3. **`prefill_buffer()`** adds every demo transition with the *executed* action and `done` / time-limit flags matching the env
    (`TimeLimit.truncated` only for timeouts). A file whose recorded reward configuration (`reward_config` attribute, written by
    `collect`) differs from the run's, or is missing, has its rewards recomputed by replay first (`relabel_rewards`, ~3 s per episode).
@@ -112,9 +120,16 @@ Order of operations:
    reshape the BC actor; an auto temperature drifted 0.01 → 0.0022 in 5 000 steps when not frozen).
 6. **`model.learn()`** with `CheckpointCallback` (every 100 k steps) and **`BestSuccessCallback`** (every 20 k steps: 20
    deterministic episodes; ~40 % extra env steps). It keeps the model with the best **success rate** (ties: higher mean return),
-   not SB3's best mean return, which can rise while success falls. Each new best is saved as
-   `models/sysmic_rl_<timesteps>_<success %>.zip` (e.g. `sysmic_rl_140000_55.zip`) and as `<out>/best_model.zip`. Then `final.zip`.
-   The success in the name is from 20 episodes: confirm with `evaluate` (200).
+   not SB3's best mean return, which can rise while success falls. Each new best is saved as `<out>/best_model.zip` and as
+   `models/sysmic_rl_<training steps>_<success %>.zip`, then `models/` is pruned to the top `--keep-models`. Then `final.zip`.
+
+### Saved models: `models/`
+* **Name:** `sysmic_rl_<training steps>_<success %>.zip`, all in one flat folder. Training steps count the whole history: a run
+  continued from `sysmic_rl_320000_40.zip` saves its first best after 20 k steps as `sysmic_rl_340000_<success>.zip`.
+* **Score** (`model_score`): `0.8 × success / 100 + 0.2 × steps / max steps over the folder` (`--score-weight`). Success dominates;
+  training amount breaks near-ties. `--init best` takes the top score; `--keep-models 5` keeps the top 5 and deletes the rest.
+* The success in a name comes from 20 evaluation episodes (±10 %): e.g. R1b's `…_320000_40` was 34 % over 200 episodes and
+  `…_140000_35` was 38 %. For a decision, `evaluate` the candidates (or `--verify-episodes 200`).
 
 Speed: ~120 env steps/s for one run (~85 with three in parallel); 500 k steps ≈ 1.5–2 h.
 
@@ -124,6 +139,23 @@ Speed: ~120 env steps/s for one run (~85 with three in parallel); 500 k steps �
 | SB3 defaults, auto temperature | `ent_coef` 0.01 → 11, critic loss 1e6–1e7, 0 % | fixed `ent_coef` 0.01 |
 | fixed temperature, plain critic | Q ≈ 9e4 (true values ≤ ~1000), actor chased it | LayerNorm critic + idle-arm masking |
 | LayerNorm critic | Q bounded but still climbing; the actor drifted into collisions within 20 k steps (grasps 58 → 0 %) | BC term + clipped target; and first a BC actor that actually succeeds (20 %: noise, stage cues, gripper weight, expert fix) |
+
+### BC weight: fade or keep
+| Run (from the 20 % BC model) | BC weight | 20-episode evals | Best over 200 episodes |
+|---|---|---|---|
+| R1 | 1.0 → 0.1 over 250 k | 25–55 % until 220 k, then 0–5 % | 29 % (at 140 k) |
+| R1b | 1.0 constant | 10–40 %, no collapse to 380 k | 38 % (at 140 k) |
+
+| pilot | 0.4 constant | 5–50 %, no collapse to 300 k | 39 % (at 80 k), plate 22 % |
+
+The default is therefore a constant weight (`--bc-final` = `--bc-weight`). 0.4 matched 1.0 in fewer steps; 1.0 stays the default
+as the setting proven over the longer runs.
+
+### Continuing from the best model, with 3× demos (the current best policy)
+`--init best --init-mode full` from R1b's `sysmic_rl_320000_40` (34 % over 200 episodes), demos ≈ 4× (≈ 1 800 episodes incl.
+≈ 530 plate-only), `--buffer 2000000`, BC weight 1.0, 500 k more steps. 20-episode evals 20–70 %; the best checkpoint,
+**`sysmic_rl_620000_70`, scored 58 % over 200 episodes** (ramekin 74 %, bowl 60 %, tumbler 59 %, plate 34 %, left arm 61 %, right
+67 %). The run's final model scored 42 %: keep the best checkpoint, not the last.
 
 ### Reward comparison
 Three runs from the 20 % BC model (BC term 1.0 → 0.1 over 250 k steps, gripper weight 30, clipped target), `eval/success_rate`
@@ -170,7 +202,7 @@ per arm mode (`arm:both` = bimanual) and the mean return. Python: `evaluate(poli
 
 ## Testing strategy
 
-**1. Unit checks** (`tests/test_training.py`, 12 tests, part of `PYTHONPATH= uv run pytest`, ~1–3 min; skipped without torch / SB3):
+**1. Unit checks** (`tests/test_training.py`, 16 tests, part of `PYTHONPATH= uv run pytest`, ~1–3 min; skipped without torch / SB3):
 
 | Test | Checks |
 |---|---|
@@ -181,7 +213,11 @@ per arm mode (`arm:both` = bimanual) and the mean return. Python: `evaluate(poli
 | `test_short_learn_and_evaluate` | 200 steps of `model.learn()` on the real env; `evaluate()` returns a rate in [0, 1] |
 | `test_masked_layernorm_critic` | LayerNorm present; Q ignores the idle arm's entries but not the active arm's; save / load round trip |
 | `test_relabel_rewards_replays_exactly` | replay reproduces the stored rewards; a bigger success bonus changes only the success step |
-| `test_best_success_callback_saves_named_models` | each new best eval success rate is saved as `models/sysmic_rl_<timesteps>_<success %>.zip` and `best_model.zip` |
+| `test_best_success_callback_saves_named_models` | each new best is saved flat as `sysmic_rl_<offset + steps>_<success %>.zip` (+ `best_model.zip`); the folder is pruned |
+| `test_model_score_and_ranking` | the score formula and order; subfolders and foreign names ignored; `w = 1` = success only |
+| `test_prune_models_keeps_the_top_by_score` | pruning keeps the top k and leaves other files alone |
+| `test_load_full_copies_actor_and_critic` | `load_full` reproduces the source's actor, critics and target critics |
+| `test_pick_best_model_by_score_or_verified` | score-only pick from names; with `verify_episodes`, candidates are evaluated in worker processes |
 | `test_reward_config_recorded_and_rewritten` | `collect` records the reward configuration; `rewrite_rewards` updates rewards and record in place |
 | `test_q_bounds_and_target_clip` | the bound formula; with a tight clip the critic stays inside it, without it Q grows past it |
 | `test_bc_term_pulls_the_actor_to_the_demos` | the BC term halves the actor's error on the demo labels in 300 updates |

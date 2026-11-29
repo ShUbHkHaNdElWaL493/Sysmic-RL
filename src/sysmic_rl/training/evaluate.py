@@ -9,7 +9,8 @@ import numpy as np
 from sysmic_rl.env import SysmicBotConfig, SysmicBotEnv
 
 
-def evaluate(policy_fn, cfg=None, episodes=100, seed=1000, render=False):
+def evaluate(policy_fn, cfg=None, episodes=200, seed=1000, render=False, out=None, quiet=False):
+    """Success rate over `episodes` fixed-seed episodes; `out` (a dict) also receives per-group rates and mean_return."""
     env = SysmicBotEnv(cfg or SysmicBotConfig(), render_mode="human" if render else None)
     per = defaultdict(list)
     returns = []
@@ -24,9 +25,12 @@ def evaluate(policy_fn, cfg=None, episodes=100, seed=1000, render=False):
         per[info["object"]].append(si["success"]); per[f"arm:{info['arm']}"].append(si["success"])
         per["ALL"].append(si["success"]); returns.append(R)
     env.close()
-    for k, v in sorted(per.items()):
-        print(f"{k:12s} success {np.mean(v):.2f}  ({int(np.sum(v))}/{len(v)})")
-    print(f"mean return {np.mean(returns):.1f}")
+    if not quiet:
+        for k, v in sorted(per.items()):
+            print(f"{k:12s} success {np.mean(v):.2f}  ({int(np.sum(v))}/{len(v)})")
+        print(f"mean return {np.mean(returns):.1f}")
+    if out is not None:
+        out.update({k: float(np.mean(v)) for k, v in per.items()}, mean_return=float(np.mean(returns)))
     return float(np.mean(per["ALL"]))
 
 

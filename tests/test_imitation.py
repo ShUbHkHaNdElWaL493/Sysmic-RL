@@ -155,6 +155,37 @@ def test_collect_and_load(cfg, env, tmp_path):
     assert d["actions"].shape[1] == 13 and len(d["obs"]) == len(d["rewards"]) == len(d["next_obs"])
 
 
+def test_collect_forced_object_and_replay(cfg, tmp_path):
+    """collect(object_name=...) uses that utensil every episode and records it, so a reward replay reproduces it."""
+    from sysmic_rl.imitation.dataset import relabel_rewards
+    out = tmp_path / "plate.h5"
+    collect(2, str(out), cfg, noise=0.0, seed=3, keep_failures=True, object_name="plate", log=lambda *_: None)
+    with h5py.File(out, "r") as f:
+        eps = [f[k] for k in sorted(f.keys())]
+        assert all(g.attrs["object"] == "plate" and g.attrs["arm"] == "both" and g.attrs["reset_object"] == "plate"
+                   for g in eps)
+    d, _ = load_demos(str(out), successful_only=False)
+    # replay in a fresh env, as train_sac / dataset --relabel do (the shared test env has seen resets with special
+    # options such as forced table poses, which other tests leave behind)
+    from sysmic_rl.env import SysmicBotEnv
+    assert np.allclose(relabel_rewards(str(out), SysmicBotEnv(cfg)), d["rewards"])
+
+
+def test_load_many_skips_empty_files(tmp_path):
+    """A demo file without stored episodes (every episode failed) is skipped, not fatal; all empty raises."""
+    from sysmic_rl.imitation.dataset import load_many
+    full, empty = tmp_path / "full.h5", tmp_path / "empty.h5"
+    with DemoWriter(full) as w:
+        w.write_episode(np.zeros((3, 4)), np.zeros((2, 13)), np.zeros((2, 13)), np.zeros(2), [False, True],
+                        [False, False], success=True)
+    DemoWriter(empty).close()
+    msgs = []
+    parts = load_many([str(empty), str(full)], log=msgs.append)
+    assert len(parts) == 1 and len(parts[0]["obs"]) == 2 and "skipped" in msgs[0]
+    with pytest.raises(ValueError):
+        load_many([str(empty)], log=None)
+
+
 class _ConstantPolicy:
     """Stand-in for an SB3 model in DAgger mode."""
     def predict(self, obs, deterministic=True):

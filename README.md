@@ -116,7 +116,7 @@ FILES` = `python -m sysmic_rl.imitation.dataset --relabel FILES`). `import sysmi
 uv sync                            # installs pyproject.toml's dependencies (MuJoCo, Gymnasium, SB3 + torch, h5py) + the dev group (pytest)
 PYTHONPATH= uv run pytest          # PYTHONPATH= keeps ROS pytest plugins out
 ```
-**Success:** `65 passed` (~4 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
+**Success:** `71 passed` (~5 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
 
 **1 — look at it**
 ```bash
@@ -131,28 +131,40 @@ uv run python -m sysmic_rl.training.evaluate --expert --episodes 200
 **Success:** ≥ 75 % overall and per object (currently 85 %; see [imitation §Current performance](src/sysmic_rl/imitation/README.md#current-performance)).
 Everything downstream copies the expert, so its success rate is the ceiling.
 
-**3 — collect demonstrations** (8 × 50 episodes per noise level, in parallel; at most ~16 collectors at once: each needs ~0.85 GB)
+**3 — collect demonstrations** (24 × 50 episodes at noise 0.5, 24 × 50 at 0.7, 16 × 50 plate-only; run in waves of 8, i.e.
+≤ 16 collectors at once: each needs ~0.85 GB)
 ```bash
-for i in 1 2 3 4 5 6 7 8; do
-  uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.5 --seed $((90+i)) --out data/fx_c05_s$((90+i)).h5 &   # 0.5 = default
-  uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.7 --seed $((100+i)) --out data/fx_c07_s$((100+i)).h5 &
-done; wait
+for w in 0 1 2; do                     # 3 waves x 8: noise 0.5 and 0.7, random utensil
+  for i in 1 2 3 4 5 6 7 8; do s=$((100*w+i))
+    uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.5 --seed $((1000+s)) --out data/fx_c05_s$((1000+s)).h5 &
+    uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.7 --seed $((2000+s)) --out data/fx_c07_s$((2000+s)).h5 &
+  done; wait
+done
+for w in 0 1; do                       # 2 waves x 8: plate only (always both arms)
+  for i in 1 2 3 4 5 6 7 8; do s=$((3000+100*w+i))
+    uv run python -m sysmic_rl.imitation.collect --episodes 50 --object plate --seed $s --out data/fx_p05_s$s.h5 &
+  done; wait
+done
 ```
-**Success:** ~270 + ~160 stored (successful) episodes; noise is what teaches BC to recover (0.1 gave 0 % BC success).
+**Success:** ≈ 1 800 stored (successful) episodes, ≈ 530 of them the plate. Noise teaches BC to recover (0.1 gave 0 % BC success);
+the plate-only files took the plate from 0 % to 12 % (BC) and 34 % (SAC).
 
 **4 — behaviour cloning**
 ```bash
-uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 --out runs/bc --device cuda
+uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_*.h5 --out runs/bc --device cuda
                                    # defaults: 200 epochs, gripper weight 30
 uv run python -m sysmic_rl.training.evaluate --model runs/bc/bc_sac.zip --episodes 200
 ```
-**Success:** `val_mse` decreases and plateaus; currently **20 %** success (single-arm utensils; the plate, carried with both arms, 0 %).
+**Success:** `val_mse` decreases and plateaus; currently **29 %** success (plate, carried with both arms, 12 %). This model is kept
+as `models/bc.zip`.
 DAgger (`collect --policy`) is available but made BC worse with this expert (imitation README, Results).
 
 **5 — RL fine-tuning**
 ```bash
-uv run python -m sysmic_rl.training.train_sac --init runs/bc/bc_sac.zip --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 \
-    --out runs/sac --steps 500000    # defaults: BC term 1.0 -> 0.1 over steps/2, gripper weight 30, success bonus 1000
+uv run python -m sysmic_rl.training.train_sac --init runs/bc/bc_sac.zip --demos data/fx_*.h5 --buffer 2000000 \
+    --out runs/sac --steps 500000    # defaults: BC term 1.0 (constant), gripper weight 30, success bonus 1000
+# continue from the best saved model (by score) with its critic:
+uv run python -m sysmic_rl.training.train_sac --init best --init-mode full --demos data/fx_*.h5 --buffer 2000000 --out runs/sac2
 tensorboard --logdir runs
 ```
 Hours. **Success:** `eval/success_rate` starts near the BC level and climbs; if it collapses early see
@@ -160,7 +172,8 @@ Hours. **Success:** `eval/success_rate` starts near the BC level and climbs; if 
 
 **6 — final evaluation**
 ```bash
-uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --episodes 200
+uv run python -m sysmic_rl.training.train_sac --prune-only        # ranks models/ by score (prunes to the top 5)
+uv run python -m sysmic_rl.training.evaluate --model models/sysmic_rl_<steps>_<succ>.zip   # 200 episodes by default
 ```
 
 ### Files the workflow creates
@@ -169,7 +182,7 @@ uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --e
 | `data/*.h5` | `collect.py` | demonstrations |
 | `runs/bc*/bc_sac.zip` | `pretrain_bc.py` | BC-pretrained SAC model |
 | `runs/sac/` | `train_sac.py` | TensorBoard logs, checkpoints, `best_model.zip`, `final.zip` |
-| `models/sysmic_rl_<steps>_<succ%>.zip` | `train_sac.py` | every new best model (by eval success rate) |
+| `models/sysmic_rl_<steps>_<succ%>.zip` | `train_sac.py` | saved best models (flat; training steps counted across continued runs); the top 5 by score are kept |
 
 **Compatibility:** demos and models are only valid for the code that made them. Demos store 114-D observations, rewards and actions:
 changing the observation, action scales, utensil set, torque limits, scene or the expert means re-collecting. A reward change alone
@@ -182,8 +195,8 @@ input / output sizes: a different observation size or network means retraining.
 |---|---|---|
 | MJCF | robot + scene XML: well-formed, robot unchanged, matches `ARMS` / `SceneConfig` / the generator, utensils settle | `PYTHONPATH= uv run pytest tests/test_mjcf.py` (8 tests, ~2 s) |
 | Env | Gym API, rendering, torque overrides, gripper calibration, shelf / table / grasp geometry, episode rules | `PYTHONPATH= uv run pytest tests/test_env.py` (25 tests) |
-| Imitation | planner paths, min-jerk tracking, one full successful episode per utensil, stage cues, dataset / phases / collect / DAgger, BC (+ weights) | `PYTHONPATH= uv run pytest tests/test_imitation.py` (16 tests) |
-| Training | SAC setup, demo pre-fill, critic warm-up, actor-only loading, masked LayerNorm critic, reward relabelling, target clip, BC term, short learn + evaluate | `PYTHONPATH= uv run pytest tests/test_training.py` (12 tests) |
+| Imitation | planner paths, min-jerk tracking, one full successful episode per utensil, stage cues, dataset / phases / collect / DAgger, BC (+ weights) | `PYTHONPATH= uv run pytest tests/test_imitation.py` (18 tests) |
+| Training | SAC setup, demo pre-fill, critic warm-up, actor-only loading, masked LayerNorm critic, reward relabelling, target clip, BC term, short learn + evaluate | `PYTHONPATH= uv run pytest tests/test_training.py` (16 tests) |
 | Package root | `import sysmic_rl` loads no MuJoCo / torch / SB3; lazy attributes; `sysmic-rl` usage, unknown command, dispatch to a module's argparse | `PYTHONPATH= uv run pytest tests/test_package.py` (4 tests, < 1 s) |
 | Pipeline smoke run | collect → `pretrain_bc` → `train_sac` → `evaluate` at toy size | [training §Testing strategy](src/sysmic_rl/training/README.md#testing-strategy) |
 | Workspace gate | every utensil gets a reachable shelf spot and goal, no spawn overlaps (part of test_env) | `PYTHONPATH= uv run pytest -k workspace` |
@@ -225,10 +238,12 @@ Details: [env §Testing strategy](src/sysmic_rl/env/README.md#testing-strategy),
 
 * The env and the scripted expert are tested on the real scene; the expert succeeds in 85 % of episodes (plate 80 %, bowl 78 %,
   tumbler 95 %, ramekin 84 %). Remaining failures are mostly grasps or carries the planner cannot find.
-* Best BC policy: 20 % success over 200 episodes (tumbler 41 %, ramekin 18 %, bowl 14 %, plate 0 %); bimanual (plate) is next.
-* SAC fine-tuning: plain SAC destroyed the BC policy (temperature blow-up, then critic overestimation); the current setup (fixed
-  temperature, LayerNorm masked critic, BC term, clipped target) with a success bonus of 1000 improves on BC: best checkpoint
-  **29 % over 200 episodes** (BC: 20 %), incl. the first bimanual (plate) successes. It collapsed once the BC weight decayed to
-  0.1, so the BC term is now kept at full weight (rerun in progress).
+* Best BC policy (`models/bc.zip`): 29 % over 200 episodes (ramekin 46 %, bowl 40 %, tumbler 17 %, plate 12 %).
+* **Best policy: `models/sysmic_rl_620000_70.zip`, 58 % over 200 episodes** (ramekin 74 %, bowl 60 %, tumbler 59 %, plate 34 %;
+  left arm 61 %, right 67 %); the expert reaches 85 %.
+* SAC fine-tuning: plain SAC destroyed the BC policy (temperature blow-up, then critic overestimation). What works: fixed
+  temperature, LayerNorm masked critic, a constant BC term, clipped target, success bonus 1000, and continuing from the best
+  saved model (actor + critic) with more demos (the 58 % model). Success swings between checkpoints (the final model of that run:
+  42 %), so the best checkpoint by evaluated success is what is kept.
 * State-based observations (perfect object pose); vision would be a later distillation step.
 * One environment per training run; fixed base (the wheels are not used).

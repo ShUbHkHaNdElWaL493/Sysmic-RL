@@ -18,7 +18,7 @@ import numpy as np
 
 from sysmic_rl.env import SysmicBotConfig
 from sysmic_rl.imitation.bc import pretrain_actor
-from sysmic_rl.imitation.dataset import load_demos
+from sysmic_rl.imitation.dataset import load_many
 from sysmic_rl.imitation.expert import CLOSE, DONE, FAIL, RELEASE
 from sysmic_rl.training.common import build_sac, make_vec_env
 
@@ -39,9 +39,9 @@ if __name__ == "__main__":
         cfg.scene.scene_xml = a.scene_xml
     venv = make_vec_env(cfg)
     model = build_sac(venv, a.out, device=a.device, buffer_size=1)   # the buffer is not used here
-    parts = [load_demos(f)[0] for f in a.demos]
-    parts += [load_demos(f, successful_only=False, drop_phases=None if a.keep_hold_still else (DONE, FAIL))[0]
-              for f in a.dagger]
+    parts = load_many(a.demos)                                       # empty files are skipped with a warning
+    if a.dagger:
+        parts += load_many(a.dagger, successful_only=False, drop_phases=None if a.keep_hold_still else (DONE, FAIL))
     obs = np.concatenate([d["obs"] for d in parts])
     lab = np.concatenate([d["expert_actions"] for d in parts])
     print(f"BC on {len(obs)} transitions")

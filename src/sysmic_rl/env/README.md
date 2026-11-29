@@ -156,7 +156,7 @@ a per-object correction of the shared 1 cm-rod calibration.
 
 **Why the stage cues** (`_stage_cues()`): the expert decides by its phase and timers, which the rest of the observation does not
 show. Without them a cloned policy hovered after lifting and never opened the gripper on the goal (0 % success); with them (and
-gripper-weighted BC) it reached 20 %. They are computed from the current state only, so a policy has them at run time.
+gripper-weighted BC) it reached 20 %, 29 % with more demos. They are computed from the current state only, so a policy has them at run time.
 `at_grasp_pose` (hands within 1 cm of the plan) rarely fires: contact usually happens before that.
 
 ### `grasp_plan(obj_pos=None, sides=None, obj_yaw=None) -> {side: (point, tool_axis, close_axis)}`
@@ -227,7 +227,7 @@ ignores the utensils, the table and the path, so it is a necessary, not sufficie
 All tests run on the real files (no stubs). `tests/conftest.py` builds one env per session (30 000-sample reach cloud) shared by
 `test_env.py` and `test_imitation.py`.
 ```bash
-PYTHONPATH= uv run pytest                          # all 65 tests, ~4 min (PYTHONPATH= keeps ROS pytest plugins out)
+PYTHONPATH= uv run pytest                          # all 71 tests, ~5 min (PYTHONPATH= keeps ROS pytest plugins out)
 PYTHONPATH= uv run pytest tests/test_mjcf.py       # the MJCF checks alone, ~2 s
 PYTHONPATH= uv run pytest tests/test_env.py        # the env package
 uv run python tests/test_mjcf.py [-m file.xml]     # open the scene (or any MJCF) in the MuJoCo viewer
