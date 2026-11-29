@@ -29,10 +29,11 @@ def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0,
         for ep in range(n_episodes):
             obs, info = env.reset(seed=seed * 100003 + ep)
             expert.reset()
-            O, A, E, R, T, U = [obs], [], [], [], [], []
+            O, A, E, R, T, U, P = [obs], [], [], [], [], [], []
             done = False
             while not done:
                 a_exp = expert.act(env)
+                P.append(expert.phase)                       # phase that produced the label
                 if policy is not None and rng.random() > beta:
                     a_exec = policy.predict(obs, deterministic=True)[0]
                 else:
@@ -44,7 +45,7 @@ def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0,
             stats["success" if ok else "fail"] += 1
             per_obj[(info["object"], ok)] += 1
             if ok or keep_failures:
-                w.write_episode(O, A, E, R, T, U, success=ok, object=info["object"], arm=info["arm"])
+                w.write_episode(O, A, E, R, T, U, phases=P, success=ok, object=info["object"], arm=info["arm"])
             if (ep + 1) % 10 == 0:
                 log(f"[{ep + 1}/{n_episodes}] expert success rate {stats['success'] / (ep + 1):.2f}")
     env.close()

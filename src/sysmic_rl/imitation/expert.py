@@ -52,6 +52,16 @@ class _Move:
     The duration keeps the peak speed <= vmax and the peak acceleration <= amax (in steps-at-full-speed units)."""
 
     def __init__(self, env, waypoints, vmax, amax):
+        # The start is read from env.target when the move BEGINS (first use), not when it is created: the expert
+        # queues several moves at once (up + across), and a move built early would start from the pre-lift pose,
+        # i.e. drop back down before going across.
+        self._args, self._ready = (env, waypoints, vmax, amax), False
+
+    def _init(self):
+        if self._ready:
+            return
+        env, waypoints, vmax, amax = self._args
+        self._ready = True
         self.joints = env.action_mask > 0
         for s in env.sides:
             self.joints[env.sl[s].stop - 1] = False
@@ -70,6 +80,7 @@ class _Move:
 
     def next(self):
         """Advance one step; returns the target configuration."""
+        self._init()
         self.k += 1
         tau = min(1.0, self.k / self.T)
         self.s = self.total * tau ** 3 * (10 - 15 * tau + 6 * tau ** 2)
@@ -80,10 +91,12 @@ class _Move:
 
     @property
     def done(self):
+        self._init()
         return self.k >= self.T
 
     @property
     def end(self):
+        self._init()
         return self.pts[-1]
 
 

@@ -11,8 +11,11 @@ import torch as th
 
 
 def pretrain_actor(model, obs, labels, epochs=100, batch_size=512, lr=3e-4, val_frac=0.1,
-                   target_log_std=-2.0, std_weight=0.1, seed=0, log=print):
-    """MSE on the deterministic action + pull log-std down so early RL exploration doesn't wreck the clone."""
+                   target_log_std=-2.0, std_weight=0.1, seed=0, weights=None, log=print):
+    """MSE on the deterministic action + pull log-std down so early RL exploration doesn't wreck the clone.
+
+    weights: optional (n, action_dim) per-entry loss weights (e.g. up-weight the gripper on the rare release steps);
+    the training loss is sum(w * err^2) / sum(w) per batch. The reported val_mse stays unweighted."""
     actor, dev = model.actor, model.device
     n = len(obs)
     rng = np.random.default_rng(seed)
@@ -21,6 +24,7 @@ def pretrain_actor(model, obs, labels, epochs=100, batch_size=512, lr=3e-4, val_
     va, tr = perm[:nv], perm[nv:]
     X = th.as_tensor(obs, dtype=th.float32, device=dev)
     Y = th.as_tensor(labels, dtype=th.float32, device=dev)
+    Wt = None if weights is None else th.as_tensor(np.broadcast_to(weights, labels.shape), dtype=th.float32, device=dev)
     opt = th.optim.Adam(actor.parameters(), lr=lr, weight_decay=1e-5)
     sched = th.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     best = (1e9, None)
@@ -31,7 +35,9 @@ def pretrain_actor(model, obs, labels, epochs=100, batch_size=512, lr=3e-4, val_
             idx = th.as_tensor(tr[i:i + batch_size], device=dev)
             mean, log_std, _ = actor.get_action_dist_params(X[idx])
             pred = th.tanh(mean)
-            loss = th.nn.functional.mse_loss(pred, Y[idx]) + std_weight * ((log_std - target_log_std) ** 2).mean()
+            se = (pred - Y[idx]) ** 2
+            mse = se.mean() if Wt is None else (Wt[idx] * se).sum() / Wt[idx].sum()
+            loss = mse + std_weight * ((log_std - target_log_std) ** 2).mean()
             opt.zero_grad(); loss.backward(); opt.step()
         sched.step()
         with th.no_grad():

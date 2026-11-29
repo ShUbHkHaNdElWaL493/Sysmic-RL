@@ -1,6 +1,7 @@
 """Tests of the imitation package (planner, expert, dataset, collect, bc) on the real scene; fixtures in conftest.py."""
 import copy
 
+import h5py
 import numpy as np
 import pytest
 
@@ -105,6 +106,23 @@ def test_dataset_roundtrip_and_filter(tmp_path):
     assert n_all == 3 and len(d_all["obs"]) == 12
     _, n_one = load_demos(path, max_episodes=1)
     assert n_one == 1
+    d_ph, _ = load_demos(path, successful_only=False, drop_phases=(7,))  # no phases stored: drop_phases is a no-op
+    assert len(d_ph["obs"]) == 12
+
+
+def test_dataset_phases_drop_hold_still_steps(tmp_path):
+    path = tmp_path / "p.h5"
+    obs = np.arange(6 * 2, dtype=np.float32).reshape(6, 2)
+    act = np.tile(np.arange(5, dtype=np.float32)[:, None], (1, 13))
+    phases = [1, 1, 3, 7, 7]                                            # approach, approach, carry, fail, fail
+    with DemoWriter(path) as w:
+        w.write_episode(obs, act, act, np.zeros(5), [False] * 5, [False] * 4 + [True], phases=phases, success=False)
+    d, _ = load_demos(path, successful_only=False)
+    assert len(d["obs"]) == 5
+    d, _ = load_demos(path, successful_only=False, drop_phases=(6, 7))
+    assert len(d["obs"]) == 3 and np.allclose(d["actions"][:, 0], [0, 1, 2])
+    assert np.allclose(d["obs"], obs[:3]) and np.allclose(d["next_obs"], obs[1:4])  # pairs stay aligned
+    assert list(d["phases"]) == [1, 1, 3]                               # phases come back with the steps
 
 
 def test_collect_and_load(cfg, env, tmp_path):
@@ -130,6 +148,9 @@ def test_collect_dagger_mode_keeps_failures(cfg, tmp_path):
     d, n = load_demos(str(out), successful_only=False)
     assert n == 2 and np.allclose(d["actions"], 0.25)                  # the policy drove every step ...
     assert not np.allclose(d["expert_actions"], 0.25)                  # ... while the expert still labelled them
+    with h5py.File(out, "r") as f:                                     # the expert's phase is stored per step
+        g = f[sorted(f.keys())[0]]
+        assert g["phases"].shape == g["rewards"].shape and set(g["phases"][:]) <= set(range(8))
 
 
 def test_bc_pretrain_reduces_val_mse(env, cfg, tmp_path):
@@ -144,3 +165,24 @@ def test_bc_pretrain_reduces_val_mse(env, cfg, tmp_path):
     res = pretrain_actor(model, d["obs"], d["expert_actions"], epochs=20, batch_size=64, log=log.append)
     first = float(log[0].split("val_mse")[1].split()[0])
     assert res["val_mse"] < first
+
+
+def test_bc_weights_pull_the_weighted_entries(env):
+    """A large weight on one action entry makes BC fit that entry (here: a label only some samples carry)."""
+    pytest.importorskip("torch")
+    sac = pytest.importorskip("stable_baselines3")
+    from sysmic_rl.imitation.bc import pretrain_actor
+    rng = np.random.default_rng(0)
+    n, D = 2000, env.observation_space.shape[0]
+    obs = rng.standard_normal((n, D)).astype(np.float32)
+    lab = np.zeros((n, 13), np.float32)
+    rare = obs[:, 0] > 1.5                                              # ~7 % of the samples
+    lab[rare, 6] = -0.6                                                 # e.g. "open the left gripper"
+    errs = []
+    for w6 in (1.0, 30.0):
+        model = sac.SAC("MlpPolicy", env, buffer_size=10, policy_kwargs=dict(net_arch=[64, 64]), device="cpu", seed=0)
+        w = np.ones_like(lab); w[rare, 6] = w6
+        pretrain_actor(model, obs, lab, epochs=15, batch_size=128, weights=w, log=lambda *_: None)
+        pred = model.actor(__import__("torch").as_tensor(obs[rare]), deterministic=True).detach().numpy()
+        errs.append(float(np.mean((pred[:, 6] + 0.6) ** 2)))
+    assert errs[1] < errs[0]
