@@ -1,6 +1,8 @@
 """Behaviour cloning: pre-train the actor of a fresh SAC model on demonstrations, save it as a SAC zip.
 
-  uv run python -m sysmic_rl.training.pretrain_bc --demos data/demos.h5 --dagger data/dagger1.h5 --out runs/bc
+  uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 --out runs/bc --device cuda
+
+Defaults (200 epochs, gripper weight 30 on close / release steps) are the settings of the best BC model so far.
 
 --demos  : expert-driven files; only successful episodes are used.
 --dagger : policy-driven files (collect --policy); ALL episodes are used, since the expert labels every state whether the
@@ -26,9 +28,9 @@ if __name__ == "__main__":
     p.add_argument("--dagger", nargs="*", default=[], help="DAgger HDF5 files (all episodes, hold-still labels dropped)")
     p.add_argument("--out", default="runs/bc")
     p.add_argument("--keep-hold-still", action="store_true", help="keep the DAgger hold-still steps (ablation)")
-    p.add_argument("--grip-weight", type=float, default=1.0,
+    p.add_argument("--grip-weight", type=float, default=30.0,
                    help="loss weight of the gripper actions on the expert's close / release steps (needs recorded phases)")
-    p.add_argument("--epochs", type=int, default=100)
+    p.add_argument("--epochs", type=int, default=200)
     p.add_argument("--device", default="auto")
     p.add_argument("--scene-xml", default=None)
     a = p.parse_args()

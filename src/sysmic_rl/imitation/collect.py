@@ -60,7 +60,8 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--episodes", type=int, default=100)
     p.add_argument("--out", default="data/demos.h5")
-    p.add_argument("--noise", type=float, default=0.1, help="exec-noise std (labels stay clean)")
+    p.add_argument("--noise", type=float, default=0.5,
+                   help="exec-noise std (labels stay clean); 0.5-0.7 gave the best BC, 0.1 gave 0 %%")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--policy", default=None, help="SB3 SAC zip for DAgger rollouts")
     p.add_argument("--beta", type=float, default=1.0, help="prob. expert drives each step (DAgger mix)")

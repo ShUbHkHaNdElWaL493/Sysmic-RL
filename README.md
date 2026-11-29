@@ -44,6 +44,7 @@ RL from scratch is slow: the robot must stumble into a successful grasp before i
 
 ```
 src/sysmic_rl/
+├── __init__.py              lazy subpackage access, __version__, the `sysmic-rl` command (collect, relabel, pretrain-bc, train-sac, evaluate)
 ├── env/                     THE WORLD (no learning code, no torch)
 │   ├── config.py            every tunable number (dataclasses) + OBJECT_SPECS
 │   ├── env.py               the Gymnasium environment
@@ -65,6 +66,7 @@ tests/test_mjcf.py           MJCF checks (robot + scene XML); also opens a model
 tests/test_env.py            env package tests
 tests/test_imitation.py      imitation package tests
 tests/test_training.py       training package tests
+tests/test_package.py        package root: lightweight import, lazy attributes, the sysmic-rl command line
 tests/conftest.py            shared fixtures (one env per session)
 tests/diagnostics/          scripts (not pytest tests) that explain a learned policy's failures: stage rates, BC vs expert, hand-overs, placing
 mjcf/sysmic_v2.xml           the robot — never edited by the code
@@ -104,12 +106,17 @@ The robot is **position-controlled** (MuJoCo position actuators chase `ctrl`); t
 
 Each stage: command → output → how to know it worked. Later stages hide earlier problems, so don't skip ahead.
 
+**Command line.** Every `uv run python -m sysmic_rl.<package>.<module> …` below can also be written with the `sysmic-rl` script:
+`sysmic-rl collect | relabel | pretrain-bc | train-sac | evaluate …` (e.g. `uv run sysmic-rl train-sac --help`; `sysmic-rl relabel
+FILES` = `python -m sysmic_rl.imitation.dataset --relabel FILES`). `import sysmic_rl` itself loads nothing heavy: the subpackages
+(and `sysmic_rl.SysmicBotEnv` / `SysmicBotConfig`) are imported on first use.
+
 **0 — install and test**
 ```bash
-uv add stable-baselines3 h5py tensorboard && uv add --dev pytest
+uv sync                            # installs pyproject.toml's dependencies (MuJoCo, Gymnasium, SB3 + torch, h5py) + the dev group (pytest)
 PYTHONPATH= uv run pytest          # PYTHONPATH= keeps ROS pytest plugins out
 ```
-**Success:** `60 passed` (~10 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
+**Success:** `65 passed` (~4 min). This also re-checks the gripper calibration and that every utensil gets a reachable layout.
 
 **1 — look at it**
 ```bash
@@ -127,7 +134,7 @@ Everything downstream copies the expert, so its success rate is the ceiling.
 **3 — collect demonstrations** (8 × 50 episodes per noise level, in parallel; at most ~16 collectors at once: each needs ~0.85 GB)
 ```bash
 for i in 1 2 3 4 5 6 7 8; do
-  uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.5 --seed $((90+i)) --out data/fx_c05_s$((90+i)).h5 &
+  uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.5 --seed $((90+i)) --out data/fx_c05_s$((90+i)).h5 &   # 0.5 = default
   uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.7 --seed $((100+i)) --out data/fx_c07_s$((100+i)).h5 &
 done; wait
 ```
@@ -135,8 +142,8 @@ done; wait
 
 **4 — behaviour cloning**
 ```bash
-uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 --out runs/bc --epochs 200 \
-    --grip-weight 30 --device cuda
+uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 --out runs/bc --device cuda
+                                   # defaults: 200 epochs, gripper weight 30
 uv run python -m sysmic_rl.training.evaluate --model runs/bc/bc_sac.zip --episodes 200
 ```
 **Success:** `val_mse` decreases and plateaus; currently **20 %** success (single-arm utensils; the plate, carried with both arms, 0 %).
@@ -145,7 +152,7 @@ DAgger (`collect --policy`) is available but made BC worse with this expert (imi
 **5 — RL fine-tuning**
 ```bash
 uv run python -m sysmic_rl.training.train_sac --init runs/bc/bc_sac.zip --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 \
-    --out runs/sac --steps 500000 --bc-weight 1.0 --bc-final 0.1 --bc-decay 250000 --grip-weight 30
+    --out runs/sac --steps 500000    # defaults: BC term 1.0 -> 0.1 over steps/2, gripper weight 30, success bonus 1000
 tensorboard --logdir runs
 ```
 Hours. **Success:** `eval/success_rate` starts near the BC level and climbs; if it collapses early see
@@ -161,7 +168,8 @@ uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --e
 |---|---|---|
 | `data/*.h5` | `collect.py` | demonstrations |
 | `runs/bc*/bc_sac.zip` | `pretrain_bc.py` | BC-pretrained SAC model |
-| `runs/sac/` | `train_sac.py` | TensorBoard logs, checkpoints, `best_model.zip` |
+| `runs/sac/` | `train_sac.py` | TensorBoard logs, checkpoints, `best_model.zip`, `final.zip` |
+| `models/sysmic_rl_<steps>_<succ%>.zip` | `train_sac.py` | every new best model (by eval success rate) |
 
 **Compatibility:** demos and models are only valid for the code that made them. Demos store 114-D observations, rewards and actions:
 changing the observation, action scales, utensil set, torque limits, scene or the expert means re-collecting. A reward change alone
@@ -175,7 +183,8 @@ input / output sizes: a different observation size or network means retraining.
 | MJCF | robot + scene XML: well-formed, robot unchanged, matches `ARMS` / `SceneConfig` / the generator, utensils settle | `PYTHONPATH= uv run pytest tests/test_mjcf.py` (8 tests, ~2 s) |
 | Env | Gym API, rendering, torque overrides, gripper calibration, shelf / table / grasp geometry, episode rules | `PYTHONPATH= uv run pytest tests/test_env.py` (25 tests) |
 | Imitation | planner paths, min-jerk tracking, one full successful episode per utensil, stage cues, dataset / phases / collect / DAgger, BC (+ weights) | `PYTHONPATH= uv run pytest tests/test_imitation.py` (16 tests) |
-| Training | SAC setup, demo pre-fill, critic warm-up, actor-only loading, masked LayerNorm critic, reward relabelling, target clip, BC term, short learn + evaluate | `PYTHONPATH= uv run pytest tests/test_training.py` (11 tests) |
+| Training | SAC setup, demo pre-fill, critic warm-up, actor-only loading, masked LayerNorm critic, reward relabelling, target clip, BC term, short learn + evaluate | `PYTHONPATH= uv run pytest tests/test_training.py` (12 tests) |
+| Package root | `import sysmic_rl` loads no MuJoCo / torch / SB3; lazy attributes; `sysmic-rl` usage, unknown command, dispatch to a module's argparse | `PYTHONPATH= uv run pytest tests/test_package.py` (4 tests, < 1 s) |
 | Pipeline smoke run | collect → `pretrain_bc` → `train_sac` → `evaluate` at toy size | [training §Testing strategy](src/sysmic_rl/training/README.md#testing-strategy) |
 | Workspace gate | every utensil gets a reachable shelf spot and goal, no spawn overlaps (part of test_env) | `PYTHONPATH= uv run pytest -k workspace` |
 | Expert benchmark | the acceptance test for env + expert: ≥ 75 % per object | `evaluate --expert --episodes 200` |
@@ -218,7 +227,8 @@ Details: [env §Testing strategy](src/sysmic_rl/env/README.md#testing-strategy),
   tumbler 95 %, ramekin 84 %). Remaining failures are mostly grasps or carries the planner cannot find.
 * Best BC policy: 20 % success over 200 episodes (tumbler 41 %, ramekin 18 %, bowl 14 %, plate 0 %); bimanual (plate) is next.
 * SAC fine-tuning: plain SAC destroyed the BC policy (temperature blow-up, then critic overestimation); the current setup (fixed
-  temperature, LayerNorm masked critic, BC term, clipped target) with a success bonus of 1000 improves on BC: 20 % → 35–55 % in
-  the first 160 k steps (20-episode evaluations; the success bonus of 50 and the "no pay for holding" variant fell below BC).
+  temperature, LayerNorm masked critic, BC term, clipped target) with a success bonus of 1000 improves on BC: best checkpoint
+  **29 % over 200 episodes** (BC: 20 %), incl. the first bimanual (plate) successes. It collapsed once the BC weight decayed to
+  0.1, so the BC term is now kept at full weight (rerun in progress).
 * State-based observations (perfect object pose); vision would be a later distillation step.
 * One environment per training run; fixed base (the wheels are not used).

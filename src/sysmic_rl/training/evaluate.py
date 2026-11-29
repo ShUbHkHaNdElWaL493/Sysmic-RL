@@ -33,7 +33,7 @@ def evaluate(policy_fn, cfg=None, episodes=100, seed=1000, render=False):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--model"); p.add_argument("--expert", action="store_true")
-    p.add_argument("--episodes", type=int, default=100); p.add_argument("--render", action="store_true")
+    p.add_argument("--episodes", type=int, default=200); p.add_argument("--render", action="store_true")
     p.add_argument("--scene-xml", default=None)
     a = p.parse_args()
     cfg = SysmicBotConfig()

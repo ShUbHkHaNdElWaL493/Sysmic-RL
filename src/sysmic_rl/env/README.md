@@ -227,7 +227,7 @@ ignores the utensils, the table and the path, so it is a necessary, not sufficie
 All tests run on the real files (no stubs). `tests/conftest.py` builds one env per session (30 000-sample reach cloud) shared by
 `test_env.py` and `test_imitation.py`.
 ```bash
-PYTHONPATH= uv run pytest                          # all 60 tests, ~10 min (PYTHONPATH= keeps ROS pytest plugins out)
+PYTHONPATH= uv run pytest                          # all 65 tests, ~4 min (PYTHONPATH= keeps ROS pytest plugins out)
 PYTHONPATH= uv run pytest tests/test_mjcf.py       # the MJCF checks alone, ~2 s
 PYTHONPATH= uv run pytest tests/test_env.py        # the env package
 uv run python tests/test_mjcf.py [-m file.xml]     # open the scene (or any MJCF) in the MuJoCo viewer

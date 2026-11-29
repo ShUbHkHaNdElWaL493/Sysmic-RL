@@ -146,7 +146,7 @@ uv run python -m sysmic_rl.imitation.collect --episodes 100 --policy runs/bc/bc_
 | Flag | Meaning |
 |---|---|
 | `--episodes`, `--out`, `--seed`, `--scene-xml` | episodes attempted; output file; base seed; scene override |
-| `--noise` | std of Gaussian noise on the **executed** action (labels stay clean): shows BC off-course states with their correction. Default 0.1; **0.5–0.7 works best** (see [Results](#bc-results)); 1.0 leaves too few successful episodes |
+| `--noise` | std of Gaussian noise on the **executed** action (labels stay clean): shows BC off-course states with their correction. Default 0.5; **0.5–0.7 works best** (0.1 gave 0 % BC success) (see [Results](#bc-results)); 1.0 leaves too few successful episodes |
 | `--policy`, `--beta` | DAgger: SB3 SAC zip; probability that the expert drives a step |
 
 Plain mode keeps only successful episodes; DAgger mode keeps all. The expert runs every step, also when the policy drives, and its
@@ -186,7 +186,7 @@ decay. The critic stays random (trained in `train_sac.py`, which loads only the 
 
 ## Testing strategy
 
-**1. Unit and integration checks** (`tests/test_imitation.py`, 16 tests, part of `PYTHONPATH= uv run pytest`, ~2 min; shared env from `conftest.py`):
+**1. Unit and integration checks** (`tests/test_imitation.py`, 16 tests, part of `PYTHONPATH= uv run pytest`, ~1–2 min; shared env from `conftest.py`):
 
 | Test | Checks |
 |---|---|

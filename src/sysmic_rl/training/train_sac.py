@@ -3,7 +3,8 @@
   1. (optional) load the BC-pretrained actor (actor only: critic and temperature start fresh)
   2. pre-fill the replay buffer with demo transitions (their rewards are stored in the demos)
   3. critic warm-up with the actor AND the entropy temperature frozen (a random critic must not reshape the BC actor)
-  4. online SAC, optionally with a decaying BC term in the actor loss and a clipped critic target (training/sac_bc.py)
+  4. online SAC with a decaying BC term in the actor loss (default 1.0 -> 0.1; --bc-weight 0 = plain SAC) and a clipped
+     critic target (training/sac_bc.py)
 
 Reward variants (--success-bonus, --no-hold-pay): a demo file whose recorded reward configuration differs from the run's
 (or is not recorded) has its rewards recomputed by replay (imitation.dataset.relabel_rewards), so the buffer and the
@@ -14,6 +15,7 @@ online data agree. `python -m sysmic_rl.imitation.dataset --relabel <files>` doe
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 import numpy as np
 import torch as th
@@ -65,6 +67,32 @@ def critic_warmup(model, steps, batch_size=256):
                 del model.ent_coef_tensor
 
 
+class BestSuccessCallback(EvalCallback):
+    """EvalCallback that keeps the model with the best eval SUCCESS RATE (ties: higher mean return), not SB3's best mean
+    return: return can rise while success falls (a policy holding a placed object). Every new best is saved as
+    <models_dir>/<prefix>_<timesteps>_<success %>.zip (e.g. models/sysmic_rl_140000_55.zip) and as <out>/best_model.zip."""
+
+    def __init__(self, eval_env, out, models_dir="models", prefix="sysmic_rl", **kw):
+        super().__init__(eval_env, best_model_save_path=None, log_path=out, **kw)
+        self.out, self.models_dir, self.prefix = out, models_dir, prefix
+        self.best_success, self.best_return, self.best_path = -1.0, -np.inf, None
+
+    def _on_step(self) -> bool:
+        cont = super()._on_step()
+        if self.eval_freq > 0 and self.n_calls % self.eval_freq == 0 and len(self._is_success_buffer):
+            sr, ret = float(np.mean(self._is_success_buffer)), float(self.last_mean_reward)
+            if sr > self.best_success or (sr == self.best_success and ret > self.best_return):
+                self.best_success, self.best_return = sr, ret
+                Path(self.models_dir).mkdir(parents=True, exist_ok=True)
+                self.best_path = f"{self.models_dir}/{self.prefix}_{self.num_timesteps}_{round(100 * sr)}.zip"
+                self.model.save(self.best_path)
+                self.model.save(f"{self.out}/best_model.zip")
+                if self.verbose:
+                    print(f"new best: success {sr:.0%}, return {ret:.0f} -> {self.best_path}")
+            self.logger.record("eval/best_success_rate", self.best_success)
+        return cont
+
+
 def load_actor(model, path):
     """Copy only the actor from a SAC zip (e.g. runs/bc/bc_sac.zip) into model; the critic and the temperature stay
     the model's own (an auto temperature is not carried over from the checkpoint)."""
@@ -86,11 +114,12 @@ if __name__ == "__main__":
     ap.add_argument("--target-entropy", default="auto", help='entropy target for an auto temperature (float or "auto")')
     ap.add_argument("--success-bonus", type=float, default=None, help="RewardConfig.success (default 50)")
     ap.add_argument("--no-hold-pay", action="store_true", help="no reach/grasp/lift reward once the object is placed")
-    ap.add_argument("--bc-weight", type=float, default=0.0, help="initial BC-term weight in the actor loss (0 = off)")
+    ap.add_argument("--bc-weight", type=float, default=1.0, help="initial BC-term weight in the actor loss (0 = off; needs --demos)")
     ap.add_argument("--bc-final", type=float, default=0.1, help="BC-term weight after --bc-decay steps")
     ap.add_argument("--bc-decay", type=int, default=None, help="steps over which the BC weight decays (default steps/2)")
-    ap.add_argument("--grip-weight", type=float, default=1.0, help="BC-term weight of the gripper on close/release steps")
+    ap.add_argument("--grip-weight", type=float, default=30.0, help="BC-term weight of the gripper on close/release steps")
     ap.add_argument("--no-q-clip", action="store_true", help="do not clip the critic target to the reward's bounds")
+    ap.add_argument("--models-dir", default="models", help="where each new best model is saved as sysmic_rl_<steps>_<succ%%>.zip")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--scene-xml", default=None)
     a = ap.parse_args()
@@ -139,7 +168,7 @@ if __name__ == "__main__":
         if a.warmup:
             critic_warmup(model, a.warmup)
     cbs = [CheckpointCallback(100_000, a.out, name_prefix="sac"),
-           EvalCallback(eval_env, best_model_save_path=a.out, log_path=a.out, eval_freq=20_000,
-                        n_eval_episodes=20, deterministic=True)]
+           BestSuccessCallback(eval_env, a.out, models_dir=a.models_dir, eval_freq=20_000, n_eval_episodes=20,
+                               deterministic=True)]
     model.learn(a.steps, callback=cbs, reset_num_timesteps=True, progress_bar=False)
     model.save(f"{a.out}/final.zip")

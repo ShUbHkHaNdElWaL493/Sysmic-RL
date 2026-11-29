@@ -182,3 +182,20 @@ def test_bc_term_pulls_the_actor_to_the_demos(env, demos, tmp_path):
     with th.no_grad():
         after = ((model.actor(o, deterministic=True).numpy() - lab) ** 2).mean()
     assert after < 0.5 * before
+
+
+def test_best_success_callback_saves_named_models(cfg, tmp_path):
+    """Each new best eval success rate is saved as models/sysmic_rl_<timesteps>_<success %>.zip (+ best_model.zip)."""
+    import copy
+    from sysmic_rl.training.train_sac import BestSuccessCallback
+    c = copy.deepcopy(cfg)
+    c.task.max_episode_steps = 20                                       # short eval episodes (no success possible)
+    env, eval_env = make_vec_env(c, 0), make_vec_env(c, 1)
+    model = _sac(env, tmp_path)
+    cb = BestSuccessCallback(eval_env, str(tmp_path / "out"), models_dir=str(tmp_path / "models"), eval_freq=40,
+                             n_eval_episodes=1, deterministic=True, verbose=0)
+    model.learn(80, callback=cb)
+    assert (tmp_path / "models" / "sysmic_rl_40_0.zip").exists()        # the first eval is always a new best
+    # at 80 steps success ties at 0 %; it is a new best only if the mean return is higher
+    assert cb.best_path in {str(tmp_path / "models" / f"sysmic_rl_{t}_0.zip") for t in (40, 80)}
+    assert (tmp_path / "out" / "best_model.zip").exists() and cb.best_success == 0.0

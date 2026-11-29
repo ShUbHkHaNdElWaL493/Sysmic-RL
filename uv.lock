@@ -1736,8 +1736,12 @@ dependencies = [
     { name = "mujoco" },
     { name = "numpy" },
     { name = "packaging" },
-    { name = "pytest" },
     { name = "stable-baselines3", extra = ["extra"] },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
 ]
 
 [package.metadata]
@@ -1747,9 +1751,11 @@ requires-dist = [
     { name = "mujoco", specifier = "==3.3.1" },
     { name = "numpy", specifier = "==2.2.5" },
     { name = "packaging", specifier = "==26.3" },
-    { name = "pytest", specifier = ">=9.2.0" },
     { name = "stable-baselines3", extras = ["extra"], specifier = ">=2.9.2" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=9.2.0" }]
 
 [[package]]
 name = "tensorboard"
