@@ -9,18 +9,25 @@ import torch as th  # noqa: E402
 
 from sysmic_rl.imitation.bc import pretrain_actor  # noqa: E402
 from sysmic_rl.imitation.collect import collect  # noqa: E402
-from sysmic_rl.imitation.dataset import load_demos  # noqa: E402
+from sysmic_rl.imitation.dataset import load_demos, rewards_match, rewrite_rewards  # noqa: E402
 from sysmic_rl.training.common import build_sac, make_vec_env  # noqa: E402
 from sysmic_rl.training.evaluate import evaluate  # noqa: E402
+from sysmic_rl.imitation.dataset import relabel_rewards  # noqa: E402
+from sysmic_rl.training.sac_bc import q_bounds  # noqa: E402
 from sysmic_rl.training.train_sac import critic_warmup, load_actor, prefill_buffer  # noqa: E402
 
 
 @pytest.fixture(scope="module")
-def demos(cfg, tmp_path_factory):
+def demo_file(cfg, tmp_path_factory):
     """One recorded expert episode (kept even if it fails)."""
     out = tmp_path_factory.mktemp("demos") / "d.h5"
     collect(1, str(out), cfg, seed=0, keep_failures=True, log=lambda *_: None)
-    return load_demos(str(out), successful_only=False)[0]
+    return str(out)
+
+
+@pytest.fixture(scope="module")
+def demos(demo_file):
+    return load_demos(demo_file, successful_only=False)[0]
 
 
 def _sac(env, tmp_path, **kw):
@@ -114,3 +121,64 @@ def test_masked_layernorm_critic(env, demos, tmp_path):
     with th.no_grad():
         assert th.allclose(loaded.critic(obs, noisy)[0], model.critic(obs, noisy)[0], atol=1e-6)
     assert isinstance(loaded.critic, type(model.critic))
+
+
+def test_relabel_rewards_replays_exactly(cfg, demo_file, demos):
+    """Replaying the demo under the same reward reproduces the stored rewards; a bigger success bonus changes only the
+    success step."""
+    import copy
+    from sysmic_rl.env import SysmicBotEnv
+    assert np.allclose(relabel_rewards(demo_file, SysmicBotEnv(cfg)), demos["rewards"])
+    c = copy.deepcopy(cfg)
+    c.reward.success = cfg.reward.success + 100.0
+    diff = relabel_rewards(demo_file, SysmicBotEnv(c)) - demos["rewards"]
+    n_succ = int(np.isclose(diff, 100.0).sum())
+    assert n_succ <= 1 and np.allclose(np.delete(diff, np.where(np.isclose(diff, 100.0))), 0.0)
+
+
+def test_reward_config_recorded_and_rewritten(cfg, demo_file, tmp_path):
+    """collect() records the reward configuration; rewrite_rewards() updates rewards + record in place, so train_sac
+    only relabels files whose rewards do not match the run's reward."""
+    import copy
+    import shutil
+    from sysmic_rl.env import SysmicBotEnv
+    assert rewards_match(demo_file, cfg.reward)
+    c = copy.deepcopy(cfg)
+    c.reward.success = cfg.reward.success + 100.0
+    assert not rewards_match(demo_file, c.reward)
+    f2 = str(tmp_path / "copy.h5")
+    shutil.copy(demo_file, f2)
+    r = rewrite_rewards(f2, SysmicBotEnv(c))
+    assert rewards_match(f2, c.reward) and np.allclose(load_demos(f2, successful_only=False)[0]["rewards"], r)
+
+
+def test_q_bounds_and_target_clip(env, demos, tmp_path):
+    lo, hi = q_bounds(env.cfg.reward, 0.99)
+    rw = env.cfg.reward
+    assert hi == pytest.approx((rw.reach + rw.grasp + rw.lift + rw.goal + rw.place + rw.release) / 0.01 + rw.success)
+    assert lo < 0 < hi
+    q = {}
+    for clip in (None, (-0.5, 0.5)):                                    # demo rewards are ~1-10 per step
+        model = _sac(env, tmp_path)
+        model.q_clip = clip
+        prefill_buffer(model, demos)
+        model.train(gradient_steps=400, batch_size=64)
+        o = th.as_tensor(demos["obs"][:256]); a = th.as_tensor(demos["actions"][:256])
+        with th.no_grad():
+            q[clip] = th.cat(model.critic(o, a), 1).abs().mean().item()
+    assert q[(-0.5, 0.5)] < 1.0 < q[None]
+
+
+def test_bc_term_pulls_the_actor_to_the_demos(env, demos, tmp_path):
+    model = _sac(env, tmp_path)
+    prefill_buffer(model, demos)
+    obs, lab = demos["obs"], demos["expert_actions"]
+    o = th.as_tensor(obs)
+    with th.no_grad():
+        before = ((model.actor(o, deterministic=True).numpy() - lab) ** 2).mean()
+    model.set_bc(obs, lab, weight=10.0, final=10.0, decay=1)
+    assert model.current_bc_weight() == 10.0
+    model.train(gradient_steps=300, batch_size=64)
+    with th.no_grad():
+        after = ((model.actor(o, deterministic=True).numpy() - lab) ** 2).mean()
+    assert after < 0.5 * before

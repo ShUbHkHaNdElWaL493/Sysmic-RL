@@ -126,9 +126,10 @@ a per-object correction of the shared 1 cm-rod calibration.
 | Grasp pitch | `rim_pitch` (1.0, plate), `reach_pitch` (0.95 rad at 0.24 m → 0.25 rad at 0.40 m from the pan joints; steep rims and bars), `rim_side_slope` (1.2 rad), `bar_yaw_jitter` (0.1) |
 | Bimanual | `bimanual_objects` (plate), `bimanual_y_max` (0.10), `bimanual_rim_angle` (0.8 rad) |
 | Success / failure | `place_tol_xy` (2 cm), `place_tol_z`, `place_max_tilt`, `place_max_speed`, `hold_steps` (10), `fail_tilt` |
+| Carry | `carry_clearance` (0.04 m): carry height = max(goal, shelf, object rest) + this; shared by the expert's planner and `subgoal_rel` |
 | Randomisation | `randomize_physics`, `friction_scale`, `mass_scale` |
 
-### `RewardConfig` — weights of the reward terms (see [Reward](#reward)).
+### `RewardConfig` — weights of the reward terms (see [Reward](#reward)), plus `pay_holding_when_placed` (True).
 
 ---
 
@@ -137,7 +138,7 @@ a per-object correction of the shared 1 cm-rod calibration.
 ### Spaces
 * **Action** `Box(−1, 1, (13,))` = `[lift, left×6, right×6]` (6th = gripper); inactive arms are masked to 0. Each entry moves a joint
   position target (EMA-smoothed); the robot is position-controlled.
-* **Observation** `Box(−inf, inf, (106,))` with 4 utensils; slices in `env.obs_layout`:
+* **Observation** `Box(−inf, inf, (114,))` with 4 utensils; slices in `env.obs_layout`:
 
 | Name | Size | Contents |
 |---|---|---|
@@ -150,6 +151,13 @@ a per-object correction of the shared 1 cm-rod calibration.
 | `goal_pos`, `goal_rel_obj` | 3, 3 | goal, goal − object |
 | `active_arm`, `contacts` | 2, 4 | `[1, 1]` = bimanual; finger / jaw touching the object, per arm |
 | `others_pos`, `others_present` | 9, 3 | the inactive utensils (obstacles) in `objects` order; zeros if parked |
+| `subgoal_rel` | 3 | stage cue: next carry waypoint − object (up to the carry height, across to above the goal, down onto it); zeros until grasped |
+| `stage_flags` | 5 | stage cues: `at_grasp_pose`, `grasped`, `at_carry_height`, `above_goal` (xy < 3 cm), `resting_at_goal` (placed and still) |
+
+**Why the stage cues** (`_stage_cues()`): the expert decides by its phase and timers, which the rest of the observation does not
+show. Without them a cloned policy hovered after lifting and never opened the gripper on the goal (0 % success); with them (and
+gripper-weighted BC) it reached 20 %. They are computed from the current state only, so a policy has them at run time.
+`at_grasp_pose` (hands within 1 cm of the plan) rarely fires: contact usually happens before that.
 
 ### `grasp_plan(obj_pos=None, sides=None, obj_yaw=None) -> {side: (point, tool_axis, close_axis)}`
 Used by the reward, observation, reach filter and expert. The 5-joint arms bend in a plane containing the 30°-tilted pan axis, so the
@@ -189,12 +197,18 @@ Options: `object`, `arm`, `n_others`, `goal_pos=(x, y)`, `table_pos=(x, y[, z])`
 | `lift` | `2 · clip(height gain / 0.08, 0, 1)` while grasped |
 | `goal` | `3 · (1 − tanh(6 · dist(object, goal)))` after the first grasp |
 | `place`, `release` | 2 at the goal upright and still; 1 more once released |
-| `success` | 50 after `hold_steps` placed + released (ends the episode) |
+| `success` | **1000** after `hold_steps` placed + released (ends the episode); see below why it is this large |
 | `collision` | `−min(3, 0.5 · n + 20 · penetration)`; touching an **inactive** utensil counts |
 | `action_rate`, `velocity` | small quadratic penalties |
 | `fail` | −10: object below `min(table, shelf) − 0.25 m` or tilted > `fail_tilt` |
 
 Not penalised: arm ↔ active utensil, fingertips ↔ table / shelf / base, pairs already touching at the home pose.
+
+**Holding vs releasing.** Holding a placed object still pays reach + grasp + lift + goal + place ≈ 9 per step, worth ≈ 900
+discounted (γ = 0.99). With the original bonus of 50, releasing was worth ≈ 110 (≈ 6.5 for `hold_steps`, then 50 and the episode
+ends), so RL learned to keep holding. The bonus is therefore ≥ max step reward / (1 − γ) = 1000. The alternative,
+`pay_holding_when_placed = False` (no reach / grasp / lift once placed), and the old bonus were both worse in SAC fine-tuning
+(training README, Reward comparison).
 
 ### Helpers used by the expert
 `grasp_plan()`, `grasp_axes()`, `close_signed()`, `reachable()`, `seed_config()`, `grasp_point()`, `tool_axis_world()`,
@@ -213,7 +227,7 @@ ignores the utensils, the table and the path, so it is a necessary, not sufficie
 All tests run on the real files (no stubs). `tests/conftest.py` builds one env per session (30 000-sample reach cloud) shared by
 `test_env.py` and `test_imitation.py`.
 ```bash
-PYTHONPATH= uv run pytest                          # all 46 tests, ~2 min (PYTHONPATH= keeps ROS pytest plugins out)
+PYTHONPATH= uv run pytest                          # all 60 tests, ~10 min (PYTHONPATH= keeps ROS pytest plugins out)
 PYTHONPATH= uv run pytest tests/test_mjcf.py       # the MJCF checks alone, ~2 s
 PYTHONPATH= uv run pytest tests/test_env.py        # the env package
 uv run python tests/test_mjcf.py [-m file.xml]     # open the scene (or any MJCF) in the MuJoCo viewer
@@ -236,7 +250,7 @@ uv run python tests/test_mjcf.py [-m file.xml]     # open the scene (or any MJCF
 
 | Area | Tests | Guards against |
 |---|---|---|
-| Gym API | `test_spaces_and_determinism`, `test_gym_make_and_env_checker`, `test_rgb_render` | wrong spaces, non-determinism per seed, attribute clashes (`gym.make` + `check_env`), broken rendering |
+| Gym API | `test_spaces_and_determinism`, `test_gym_make_and_env_checker`, `test_rgb_render` | wrong spaces or layout (stage cues last, zero at reset), non-determinism per seed, attribute clashes (`gym.make` + `check_env`), broken rendering |
 | Robot model | `test_torque_limits_overridden_in_env_only`, `test_gripper_calibration_matches_config`, `test_gripper_close_q_is_closed` | torque overrides leaking into the MJCF; `ArmSpec` drifting from the gripper's collision shapes (re-derived by `calibrate_gripper()`) |
 | Shelf & generator | `test_utensils_on_shelf_random_subset` (×5 seeds), `test_utensil_order_is_randomised`, `test_number_of_utensils_varies_and_can_be_forced`, `test_object_generator_matches_specs` | utensils off the shelf, tipped or overlapping; `OBJECT_SPECS` out of sync with the generator; a `CATALOG` utensil no longer building |
 | Grasp geometry | `test_grasp_plans_target_rims`, `test_grasp_offset_moves_the_target_exactly`, `test_bimanual_plan_has_opposite_sides`, `test_seed_config` | finger on the wrong side of a wall, offsets applied wrongly, hands not on opposite sides |

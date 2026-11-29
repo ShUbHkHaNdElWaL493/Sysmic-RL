@@ -24,7 +24,7 @@ def pretrain_actor(model, obs, labels, epochs=100, batch_size=512, lr=3e-4, val_
     va, tr = perm[:nv], perm[nv:]
     X = th.as_tensor(obs, dtype=th.float32, device=dev)
     Y = th.as_tensor(labels, dtype=th.float32, device=dev)
-    Wt = None if weights is None else th.as_tensor(np.broadcast_to(weights, labels.shape), dtype=th.float32, device=dev)
+    Wt = None if weights is None else th.as_tensor(np.array(np.broadcast_to(weights, labels.shape)), dtype=th.float32, device=dev)
     opt = th.optim.Adam(actor.parameters(), lr=lr, weight_decay=1e-5)
     sched = th.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
     best = (1e9, None)

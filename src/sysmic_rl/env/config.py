@@ -159,6 +159,8 @@ class TaskConfig:
     hold_steps: int = 10
     fail_tilt: float = 1.1            # rad, terminate if object tips over this far
     lift_target: float = 0.08
+    carry_clearance: float = 0.04     # object bottom above the table top / shelf while carried (expert planner and the
+                                      # `subgoal_rel` observation: carry height = max(goal, shelf, object rest) + this)
     # domain randomisation
     randomize_physics: bool = True
     friction_scale: tuple = (0.7, 1.3)
@@ -175,13 +177,16 @@ class RewardConfig:
     goal_scale: float = 6.0
     place: float = 2.0
     release: float = 1.0
-    success: float = 50.0
+    success: float = 1000.0          # >= max step reward / (1 - gamma): finishing must beat holding a placed object
+                                     # (with 50, SAC learned to keep holding; 1000 gave the best fine-tuning)
     collision: float = 0.5
     collision_pen: float = 20.0
     collision_cap: float = 3.0
     action_rate: float = 0.002
     velocity: float = 0.0005
     fail: float = 10.0
+    pay_holding_when_placed: bool = True   # False: no reach / grasp / lift reward once the object is placed (holding a
+                                           # placed object then earns less than releasing it would)
 
 
 @dataclass

@@ -14,6 +14,9 @@ def test_spaces_and_determinism(cfg):
     n_rest = len(e1.object_names) - 1
     assert e1.obs_layout["others_pos"].stop - e1.obs_layout["others_pos"].start == 3 * n_rest
     assert e1.obs_layout["others_present"].stop - e1.obs_layout["others_present"].start == n_rest
+    sg, fl = e1.obs_layout["subgoal_rel"], e1.obs_layout["stage_flags"]   # stage cues: last, 3 + 5 entries
+    assert (sg.stop - sg.start, fl.stop - fl.start, fl.stop) == (3, 5, o1.shape[0])
+    assert np.allclose(o1[sg], 0) and np.allclose(o1[fl], 0)          # nothing grasped or placed at reset
     a = e1.action_space.sample()
     s1, s2 = e1.step(a), e2.step(a)
     assert np.allclose(s1[0], s2[0]) and np.isfinite(s1[1])

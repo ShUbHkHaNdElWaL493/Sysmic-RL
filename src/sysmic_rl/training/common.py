@@ -9,6 +9,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 
 from sysmic_rl.env import SysmicBotConfig, SysmicBotEnv
 from sysmic_rl.training.policies import SysmicSACPolicy
+from sysmic_rl.training.sac_bc import SACBC
 
 
 def make_vec_env(cfg: SysmicBotConfig | None = None, seed: int = 0):
@@ -35,7 +36,8 @@ def build_sac(env, log_dir: str, device="auto", ent_coef=0.01, target_entropy="a
     plain MLP critic, "mlp", demo-seeded runs diverged: Q ~9e4 vs true values of a few hundred; see training/policies.py).
     ent_coef: a float = fixed temperature (default 0.01); "auto_<init>" = tuned towards target_entropy (SB3's "auto"
     target is -13 = -dim(action), far below a BC actor's entropy, and the temperature then grows without bound).
-    buffer_size: 1 M transitions take ~0.9 GB."""
+    buffer_size: 1 M transitions take ~0.9 GB.
+    Returns an SACBC (training/sac_bc.py): identical to SB3's SAC until set_bc() / q_clip are used."""
     policy_kwargs = dict(net_arch=dict(pi=list(net), qf=list(net)))
     policy = "MlpPolicy"
     if critic == "masked_ln":
@@ -43,7 +45,7 @@ def build_sac(env, log_dir: str, device="auto", ent_coef=0.01, target_entropy="a
         policy_kwargs.update(active_slice=_active_slice(env), layer_norm=True)
     elif critic != "mlp":
         raise ValueError(f"critic must be 'masked_ln' or 'mlp', got {critic!r}")
-    model = SAC(
+    model = SACBC(
         policy, env, learning_rate=lr, buffer_size=buffer_size, learning_starts=0, batch_size=256,
         tau=0.005, gamma=0.99, train_freq=1, gradient_steps=1, ent_coef=ent_coef, target_entropy=target_entropy,
         policy_kwargs=policy_kwargs, device=device, verbose=1,

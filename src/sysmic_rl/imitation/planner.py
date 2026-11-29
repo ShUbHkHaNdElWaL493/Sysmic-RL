@@ -47,7 +47,6 @@ class PlannerConfig:
     max_dq: float = 0.15            # rad (m for the lift) per IK iteration
     path_res: float = 0.05          # rad: joint-space collision-check resolution of a segment
     cart_step: float = 0.01         # m: Cartesian carry path resolution
-    carry_clearance: float = 0.04   # object bottom above the table top / shelf while carried
     carry_path_tol: float = 0.02    # m: max hand position error along the carry path ...
     carry_goal_tol: float = 0.012   # ... and above the goal (placing tolerates 2 cm)
     place_drop: float = 0.004       # release this far above the table top
@@ -369,7 +368,7 @@ class MotionPlanner:
         """Dense waypoints carrying the grasped object (attach() first) from where it is to rest on `goal`
         (object base centre): straight up with the lift until it clears the table and the shelf, across at that
         height, then down with the lift. Returns (waypoints, n_up, n_across) or None."""
-        c, e = self.cfg, self.env
+        e = self.env
         self.sync()
         sides = list(e.sides)
         o0 = e.object_pos()
@@ -410,7 +409,7 @@ class MotionPlanner:
 
         why = []
         heights = ([z_carry] if z_carry is not None else
-                   [max(goal[2], e.shelf[2], o0[2]) + c.carry_clearance + extra for extra in (0.0, 0.06, 0.12)])
+                   [max(goal[2], e.shelf[2], o0[2]) + e.cfg.task.carry_clearance + extra for extra in (0.0, 0.06, 0.12)])
         for z in heights:                                             # carry higher if the low path is blocked
             out = self._carry_path(q_now, o0, goal, z, targets)
             if out is not None:

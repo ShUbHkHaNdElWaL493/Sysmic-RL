@@ -87,6 +87,28 @@ def test_expert_completes_episodes(env, name):
     assert info["success"], (name, PHASE_NAMES[ex.phase], ex.planner.why)
 
 
+def test_stage_cues_follow_the_expert(env):
+    """Along a successful expert episode the stage flags switch on in task order, and while the object goes up the
+    sub-goal points straight up (the cues that let a cloned policy carry across and release)."""
+    env.reset(seed=SUCCESS_SEEDS["bowl"], options={"object": "bowl"})
+    ex, first, up_ok = ScriptedExpert(), {}, []
+    names = ["at_grasp_pose", "grasped", "at_carry_height", "above_goal", "resting_at_goal"]
+    for t in range(env.cfg.task.max_episode_steps):
+        obs, _, term, trunc, info = env.step(ex.act(env))
+        flags, sub = obs[env.obs_layout["stage_flags"]], obs[env.obs_layout["subgoal_rel"]]
+        for k, f in zip(names, flags):
+            if f and k not in first:
+                first[k] = t
+        if flags[1] and not flags[2] and not flags[3]:                  # grasped, on the way up
+            up_ok.append(sub[2] > 0 and np.linalg.norm(sub[:2]) < 1e-6)
+        if term or trunc:
+            break
+    assert info["success"]
+    # (at_grasp_pose is not checked: contact usually happens while the hands are still > 1 cm from the planned point)
+    assert first["grasped"] < first["at_carry_height"] < first["above_goal"] <= first["resting_at_goal"], first
+    assert up_ok and all(up_ok)
+
+
 def test_dataset_roundtrip_and_filter(tmp_path):
     rng = np.random.default_rng(0)
     path = tmp_path / "d.h5"

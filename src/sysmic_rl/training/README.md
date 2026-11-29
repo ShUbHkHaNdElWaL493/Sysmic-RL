@@ -6,14 +6,19 @@ stable-baselines3 (SB3) and PyTorch; imports `env` and `imitation` (never the ot
 ```
 training/
 ├── common.py        make_vec_env() and build_sac(): the shared setup
+├── policies.py      SysmicSACPolicy: LayerNorm critic that ignores the idle arm's action entries
+├── sac_bc.py        SACBC: SAC + decaying BC term + clipped critic target; q_bounds(); relabel_rewards()
 ├── pretrain_bc.py   behaviour cloning CLI: fresh SAC model + imitation.bc.pretrain_actor() → bc_sac.zip
 ├── train_sac.py     demo-seeded SAC fine-tuning (the long run)
 └── evaluate.py      success rate of the expert, a BC model or an RL model
 ```
 
 **SAC in brief.** An off-policy actor-critic for continuous actions: the actor is updated towards actions two critics rate highly,
-plus an entropy bonus (temperature `ent_coef`, tuned automatically) that keeps it exploring. Because it learns from a replay buffer,
-expert demonstrations can be put in it directly. Its deterministic action is `tanh(mean)`, exactly what BC trains.
+plus an entropy bonus (temperature `ent_coef`) that keeps it exploring. Because it learns from a replay buffer, expert demonstrations
+can be put in it directly. Its deterministic action is `tanh(mean)`, exactly what BC trains.
+
+**Pipeline:** `imitation.collect` (noisy expert demos) → `pretrain_bc` → `train_sac --init <bc> --demos <demos>` → `evaluate`.
+DAgger is supported but not part of the recommended pipeline (it made BC worse with this expert, see the imitation README).
 
 ---
 
@@ -23,67 +28,122 @@ expert demonstrations can be put in it directly. Its deterministic action is `ta
 `is_success`). Exactly one env: `prefill_buffer` assumes it. Observations are already normalised inside the env — no `VecNormalize`
 (it would desynchronise BC and RL).
 
-`build_sac(env, log_dir, device="auto", ent_init=0.01, lr=3e-4, net=(256, 256), buffer_size=1_000_000)`:
+`build_sac(env, log_dir, device="auto", ent_coef=0.01, target_entropy="auto", lr=3e-4, net=(256, 256), buffer_size=1_000_000,
+critic="masked_ln")` returns an `SACBC` (identical to SB3's SAC until its extras are switched on):
 
 | Setting | Value | Note |
 |---|---|---|
-| `learning_rate` | 3e-4 | 1e-4 if training is unstable |
-| `buffer_size` | 1 M | ~0.9 GB (106-D observations stored twice); must hold the demos + the online data to keep |
+| `learning_rate` | 3e-4 | |
+| `buffer_size` | 1 M | ~0.9 GB (114-D observations stored twice); must hold the demos + the online data to keep |
 | `learning_starts`, `batch_size` | 0, 256 | learn from the first step (the buffer starts with demos) |
-| `gamma`, `tau` | 0.99, 0.005 | ~100-step horizon vs 700-step episodes (expert successes take ~560–610 steps): the dense reward terms carry the signal |
+| `gamma`, `tau` | 0.99, 0.005 | ~100-step horizon vs 700-step episodes: the dense reward terms carry the signal |
 | `train_freq`, `gradient_steps` | 1, 1 | one update per env step |
-| `ent_coef` | `auto_0.01` | starts small so the BC policy isn't drowned in noise |
+| `ent_coef` | 0.01 (fixed) | `"auto_<init>"` tunes it towards `target_entropy`; SB3's default target (−13) is far below a BC actor's entropy and the temperature grew without bound (0.01 → 11) |
+| `critic` | `masked_ln` | `SysmicSACPolicy` (below); `mlp` = SB3's plain critic |
 | `net_arch` | pi = qf = (256, 256) | a BC checkpoint only loads into the same size |
 
 The logger (stdout + TensorBoard in `log_dir`) is set explicitly so warm-up and training land in the same run.
+
+## `policies.py` — the critic
+`SysmicSACPolicy` builds a `MaskedLayerNormCritic`: LayerNorm after every hidden layer (keeps Q bounded on actions the data never
+covers, as in RLPD) and the idle arm's 6 action entries multiplied by 0 using the observation's `active_arm` flags (the env ignores
+them, demos have 0 there, so the critic must not be fooled through them). Extra policy kwargs `active_slice`, `layer_norm` are saved
+with the model.
+
+## `sac_bc.py` — keeping RL close to the demos
+* **BC term** (`model.set_bc(obs, labels, weight, final, decay, entry_weights)`): the actor loss becomes
+  `(α log π − Q) / mean|Q| + w · weighted MSE(tanh(μ(s_demo)), a_expert)` on a demo batch (TD3+BC-style normalisation, so `w` is
+  scale-free). `w` decays linearly from `weight` to `final` over `decay` steps. `entry_weights` can up-weight the gripper on close /
+  release steps exactly as in BC.
+* **Clipped target** (`model.q_clip = q_bounds(cfg.reward, gamma)`): the critic target is clipped to the reward's discounted return
+  bounds, `[−collision_cap / (1−γ) − fail, (reach+grasp+lift+goal+place+release) / (1−γ) + success]` (e.g. [−310, 1050]).
+* **`relabel_rewards(path, env)`** (in `imitation.dataset`, re-exported): replays every stored episode (`reset_seed` attribute, or a seed search for older files) in an env
+  with another reward and returns the new rewards. Exact: the simulation is deterministic.
+* Logged extras: `train/q_pi_mean`, `train/bc_weight`, `train/bc_mse`.
 
 ---
 
 ## `pretrain_bc.py` — behaviour cloning
 
 ```bash
-uv run python -m sysmic_rl.training.pretrain_bc --demos data/demos.h5 data/dagger1.h5 --out runs/bc --epochs 100   # [--device cuda]
+uv run python -m sysmic_rl.training.pretrain_bc --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 --out runs/bc \
+    --epochs 200 --grip-weight 30 --device cuda
 ```
-Builds a fresh SAC model, trains its actor with `imitation.bc.pretrain_actor()` on the successful episodes' `expert_actions` (see the
-imitation README), and saves `runs/bc/bc_sac.zip`. Flags: `--demos` (one or more files), `--out`, `--epochs`, `--device`, `--scene-xml`.
+Builds a fresh SAC model, trains its actor with `imitation.bc.pretrain_actor()` and saves `runs/bc/bc_sac.zip`.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--demos` | (required) | expert files; successful episodes only |
+| `--dagger` | none | DAgger files: all episodes, the expert's hold-still (DONE / FAIL) steps dropped |
+| `--keep-hold-still` | off | keep those steps (ablation) |
+| `--grip-weight` | 1 | loss weight of the gripper entries on close / release steps (needs recorded phases); **30 is best** |
+| `--epochs` | 100 | 200 for the results below (the validation loss still falls at 100) |
+| `--out`, `--device`, `--scene-xml` | `runs/bc`, auto, — | |
 
 ## `train_sac.py` — demo-seeded fine-tuning
 
 ```bash
-uv run python -m sysmic_rl.training.train_sac --demos data/demos.h5 data/dagger1.h5 --init runs/bc2/bc_sac.zip --out runs/sac
+uv run python -m sysmic_rl.training.train_sac --init runs/bc/bc_sac.zip --demos data/fx_c05_s*.h5 data/fx_c07_s*.h5 \
+    --out runs/sac --steps 500000 --bc-weight 1.0 --bc-final 0.1 --bc-decay 250000 --grip-weight 30
 ```
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--demos` | none | demo files put into the replay buffer (all episodes, failures included) |
 | `--init` | none | BC checkpoint: its **actor only** is loaded (without it: RL from scratch) |
-| `--steps` | 1 000 000 | online environment steps |
-| `--warmup` | 20 000 | critic-only gradient steps after the pre-fill (0 = skip) |
-| `--buffer` | 1 000 000 | replay buffer size |
-| `--out`, `--device`, `--scene-xml` | `runs/sac`, auto, — | output folder, `cpu` / `cuda`, scene override |
+| `--steps`, `--warmup`, `--buffer` | 1 M, 20 000, 1 M | online steps; critic-only gradient steps after the pre-fill (0 = skip); buffer size |
+| `--ent-coef`, `--target-entropy` | 0.01, auto | fixed temperature, or `auto_<init>` with a target |
+| `--lr`, `--critic` | 3e-4, masked_ln | |
+| `--bc-weight`, `--bc-final`, `--bc-decay` | 0 (off), 0.1, steps/2 | BC term in the actor loss (needs `--demos`) |
+| `--grip-weight` | 1 | gripper weight inside the BC term (as in `pretrain_bc`) |
+| `--no-q-clip` | off | do not clip the critic target |
+| `--success-bonus`, `--no-hold-pay` | 1000 (config default), off | reward variants (see the env README: with a small bonus, holding a placed object pays more than releasing) |
+| `--out`, `--device`, `--scene-xml` | `runs/sac`, auto, — | |
 
 Order of operations:
-1. Build the agent, a training env and an eval env (different seeds).
-2. **`load_actor()`** copies the actor from `--init`; the critic stays freshly initialised and the temperature restarts at `ent_init`.
-3. **`prefill_buffer()`** adds every demo transition with its stored reward, the *executed* action and `done` / time-limit flags
-   matching the env (`TimeLimit.truncated` only for timeouts), so the critic sees reward-bearing states from the start.
-4. **`critic_warmup()`** trains the critics only: the actor **and the entropy temperature** are frozen. A random critic must not
-   reshape the BC actor, and the temperature must not drift while the actor cannot respond (without the freeze it moved from 0.01
-   to 0.0022 in 5 000 warm-up steps on a BC actor).
-5. **`model.learn()`** with `CheckpointCallback` (every 100 k steps) and `EvalCallback` (every 20 k steps: 20 deterministic
-   episodes, `eval/success_rate`, keeps `best_model.zip`; ~40 % extra env steps).
-6. Save `final.zip`. Outputs in `--out`: TensorBoard events, `best_model.zip`, `final.zip`, `sac_*_steps.zip`, `evaluations.npz`.
+1. Build the agent (`SACBC`), a training env and an eval env (different seeds), both with the chosen reward; set the target clip.
+2. **`load_actor()`** copies the actor from `--init`; the critic stays freshly initialised, the temperature is the model's own.
+3. **`prefill_buffer()`** adds every demo transition with the *executed* action and `done` / time-limit flags matching the env
+   (`TimeLimit.truncated` only for timeouts). A file whose recorded reward configuration (`reward_config` attribute, written by
+   `collect`) differs from the run's, or is missing, has its rewards recomputed by replay first (`relabel_rewards`, ~3 s per episode).
+   To do that once and in place: `uv run python -m sysmic_rl.imitation.dataset --relabel data/*.h5`.
+4. **`set_bc()`** with the successful demo episodes' labels (if `--bc-weight` > 0).
+5. **`critic_warmup()`** trains the critics only: the actor **and the entropy temperature** are frozen (a random critic must not
+   reshape the BC actor; an auto temperature drifted 0.01 → 0.0022 in 5 000 steps when not frozen).
+6. **`model.learn()`** with `CheckpointCallback` (every 100 k steps) and `EvalCallback` (every 20 k steps: 20 deterministic episodes,
+   `eval/success_rate`, keeps `best_model.zip`; ~40 % extra env steps). Then `final.zip`.
 
-Speed: ~110 env steps/s on one CPU env with one gradient update per step, so 1 M steps take ~2.5 h (plus evaluation); 1 M steps
-are only ~1 400 episodes.
+Speed: ~120 env steps/s for one run (~85 with three in parallel); 500 k steps ≈ 1.5–2 h.
+
+### What made SAC fine-tuning fail, and the fixes (in order)
+| Attempt (from a 0 %-success BC actor) | What happened | Fix |
+|---|---|---|
+| SB3 defaults, auto temperature | `ent_coef` 0.01 → 11, critic loss 1e6–1e7, 0 % | fixed `ent_coef` 0.01 |
+| fixed temperature, plain critic | Q ≈ 9e4 (true values ≤ ~1000), actor chased it | LayerNorm critic + idle-arm masking |
+| LayerNorm critic | Q bounded but still climbing; the actor drifted into collisions within 20 k steps (grasps 58 → 0 %) | BC term + clipped target; and first a BC actor that actually succeeds (20 %: noise, stage cues, gripper weight, expert fix) |
+
+### Reward comparison
+Three runs from the 20 % BC model (BC term 1.0 → 0.1 over 250 k steps, gripper weight 30, clipped target), `eval/success_rate`
+(20 episodes per point):
+
+| Reward | 20 k | 40 k | 60 k | 80 k | 100 k | 120 k | 140 k | then |
+|---|---|---|---|---|---|---|---|---|
+| **success bonus 1000 (R1)** | 25 % | 35 % | 20 % | 40 % | 20 % | 35 % | **55 %** | continued to 500 k |
+| no pay for holding once placed (R2) | 0 % | 10 % | 5 % | 0 % | 10 % | 5 % | 0 % | stopped |
+| success bonus 50 (R3, the old default) | 15 % | 10 % | 10 % | 20 % | 0 % | 5 % | 5 % | 0–5 % to 200 k, stopped |
+
+R3's return kept rising while its success fell to 0 %: it learned to hold the placed object. R2 removes part of the holding pay but
+still makes finishing worth less than continuing. The success bonus of 1000 is now the default (`RewardConfig.success`). All three
+critics stayed inside their clip bounds (`q_pi_mean` ≈ 400–540).
 
 ### <a name="troubleshooting"></a>Troubleshooting
 | Symptom | Likely reason | Try |
 |---|---|---|
-| Success drops to ~0 right after the start | critic not ready / too much entropy | `--warmup` 50–100 k; `ent_init` 0.001 or `lr` 1e-4 in `build_sac` |
-| Never improves beyond BC | reward doesn't separate better from worse, or too little exploration | inspect `info["reward_terms"]`; `ent_init` 0.05 |
-| Reward rises, success doesn't | reward hacking | rebalance `RewardConfig`, then **re-collect demos** |
-| `critic_loss` explodes | reward scale | scale rewards down (the success bonus 50 is the largest term) |
+| Success drops right after the start | the actor follows an untrained critic | longer `--warmup`; larger `--bc-weight` or slower `--bc-decay` |
+| `train/q_pi_mean` climbs towards the clip bound | critic overestimation on unseen actions | keep the clip; larger `--bc-weight` |
+| `ent_coef` keeps growing (auto) | target entropy far below the actor's | fixed `--ent-coef 0.01`, or `--target-entropy` near the BC actor's log π |
+| Places but stops releasing | holding pays more than finishing | `--success-bonus 1000` or `--no-hold-pay` |
+| Reward rises, success doesn't | reward hacking | inspect `info["reward_terms"]`; change `RewardConfig` (demo rewards are relabelled automatically) |
 | Shape errors in `prefill_buffer` / `load_actor` | demos or checkpoint from another observation size / `net` | re-collect demos, re-run `pretrain_bc` |
 
 ## `evaluate.py` — measure success
@@ -94,33 +154,42 @@ uv run python -m sysmic_rl.training.evaluate --model runs/sac/best_model.zip --e
 ```
 Fixed seeds (1000 + i), so models are compared on the same episodes; deterministic actions. Prints success overall, per utensil and
 per arm mode (`arm:both` = bimanual) and the mean return. Python: `evaluate(policy_fn, cfg, episodes, seed)` with
-`policy_fn(obs, env) -> action` (give it a `.reset()` if it has state, like the expert). **Judge progress by success rate, not return**.
+`policy_fn(obs, env) -> action` (give it a `.reset()` if it has state, like the expert). **Judge progress by success rate, not return**
+(gripper-weighted BC has a lower return but 20× the success).
 
 ---
 
 ## Testing strategy
 
-**1. Unit checks** (`tests/test_training.py`, part of `PYTHONPATH= uv run pytest`, ~40 s; skipped without torch / SB3):
+**1. Unit checks** (`tests/test_training.py`, 11 tests, part of `PYTHONPATH= uv run pytest`, ~1 min; skipped without torch / SB3):
 
 | Test | Checks |
 |---|---|
-| `test_make_vec_env_and_build_sac` | one env with the env's spaces; SAC with (256, 256) actor, `ent_coef` 0.01, the requested buffer, a log dir |
+| `test_make_vec_env_and_build_sac` | one env with the env's spaces; (256, 256) actor, fixed / auto temperature, the requested buffer, a log dir |
 | `test_prefill_buffer_matches_demos` | buffer rows equal the demo obs / next_obs / actions / rewards; `done` and timeout flags as the env sets them |
-| `test_critic_warmup_freezes_actor_and_temperature` | after warm-up the actor and the temperature are unchanged, the critic has moved, gradients and the optimizer are restored |
-| `test_load_actor_from_bc_checkpoint` | a saved BC model's actions are reproduced exactly; the critic is not overwritten; the temperature is reset |
+| `test_critic_warmup_freezes_actor_and_temperature` (fixed, auto) | after warm-up the actor and the temperature are unchanged, the critic has moved, gradients and the optimizer are restored |
+| `test_load_actor_from_bc_checkpoint` | a saved BC model's actions are reproduced exactly; the critic and temperature are not overwritten |
 | `test_short_learn_and_evaluate` | 200 steps of `model.learn()` on the real env; `evaluate()` returns a rate in [0, 1] |
+| `test_masked_layernorm_critic` | LayerNorm present; Q ignores the idle arm's entries but not the active arm's; save / load round trip |
+| `test_relabel_rewards_replays_exactly` | replay reproduces the stored rewards; a bigger success bonus changes only the success step |
+| `test_reward_config_recorded_and_rewritten` | `collect` records the reward configuration; `rewrite_rewards` updates rewards and record in place |
+| `test_q_bounds_and_target_clip` | the bound formula; with a tight clip the critic stays inside it, without it Q grows past it |
+| `test_bc_term_pulls_the_actor_to_the_demos` | the BC term halves the actor's error on the demo labels in 300 updates |
 
-`pretrain_actor()` itself is tested in `tests/test_imitation.py`.
+`pretrain_actor()` itself (incl. weights) is tested in `tests/test_imitation.py`.
 
-**2. CLI smoke run** (minutes; run after changing any script — this is the full pipeline at toy size):
+**2. CLI smoke run** (~5 min; run after changing any script — the full pipeline at toy size):
 ```bash
-uv run python -m sysmic_rl.imitation.collect --episodes 4 --out /tmp/s/demos.h5
-uv run python -m sysmic_rl.training.pretrain_bc --demos /tmp/s/demos.h5 --out /tmp/s/bc --epochs 3
-uv run python -m sysmic_rl.training.train_sac --demos /tmp/s/demos.h5 --init /tmp/s/bc/bc_sac.zip --out /tmp/s/sac \
-    --steps 3000 --warmup 300 --buffer 20000
-uv run python -m sysmic_rl.training.evaluate --model /tmp/s/sac/final.zip --episodes 2
+S=/tmp/smoke
+uv run python -m sysmic_rl.imitation.collect --episodes 4 --noise 0.5 --out $S/demos.h5
+uv run python -m sysmic_rl.training.pretrain_bc --demos $S/demos.h5 --out $S/bc --epochs 3 --grip-weight 30
+uv run python -m sysmic_rl.imitation.collect --episodes 2 --policy $S/bc/bc_sac.zip --beta 0.5 --out $S/dag.h5
+uv run python -m sysmic_rl.training.pretrain_bc --demos $S/demos.h5 --dagger $S/dag.h5 --out $S/bc2 --epochs 2
+uv run python -m sysmic_rl.training.train_sac --demos $S/demos.h5 --init $S/bc/bc_sac.zip --out $S/sac --steps 2000 \
+    --warmup 200 --buffer 20000 --success-bonus 1000 --no-hold-pay --bc-weight 1 --grip-weight 30
+uv run python -m sysmic_rl.training.evaluate --model $S/sac/final.zip --episodes 2
 ```
 Expect every stage to finish and write its file; success is ~0 at this size.
 
-**3. Real runs** — compare BC-only, BC + RL and RL-from-scratch (`train_sac` without `--demos` / `--init`) on the same `evaluate`
-seeds; the expert's rate (78 %) is the reference.
+**3. Real runs** — always 200 `evaluate` episodes on seeds 1000–1199, compared with the expert (85 %) and the BC model the run
+started from; `tests/diagnostics/` explains failures (see the imitation README).

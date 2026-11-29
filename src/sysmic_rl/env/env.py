@@ -654,7 +654,37 @@ class SysmicBotEnv(gym.Env):
             ("contacts", flags),   # [left finger, left jaw, right finger, right jaw]
             ("others_pos", others),  # positions of the inactive utensils on the shelf (zeros if absent), object_names order
             ("others_present", on_shelf),   # 1 if that utensil is on the shelf this episode
+            *self._stage_cues(gp, plan),
         ]
+
+    def _stage_cues(self, gp, plan):
+        """Where the task stands, from the current state only (so a learned policy has it at run time). The expert
+        decides by its phase and timers, which the rest of the observation does not show; without these cues a cloned
+        policy hovers after lifting and never opens the gripper on the goal.
+        subgoal_rel (3): next carry waypoint minus the object position: straight up to the carry height, across to above
+                         the goal, down onto it (zeros until grasped; plan_rel covers the approach).
+        stage_flags (5): at_grasp_pose (hands within 1 cm of the grasp plan, not yet grasped: close), grasped,
+                         at_carry_height, above_goal (xy within 3 cm), resting_at_goal (placed and still: release)."""
+        tc = self.cfg.task
+        pos = self.object_pos()
+        d_reach = float(np.mean([np.linalg.norm(gp[s] - plan[s][0]) for s in self.sides]))
+        grasped = self.is_grasping()
+        z_carry = max(self.goal_pos[2], self.shelf[2], self.rest_com_z) + tc.carry_clearance
+        e_xy = float(np.linalg.norm(pos[:2] - self.goal_pos[:2]))
+        at_height = pos[2] >= z_carry - 0.04          # clear of the goal table (a carried object sags 1-2 cm)
+        above_goal = e_xy < 0.03
+        resting = (e_xy < tc.place_tol_xy and abs(pos[2] - self.goal_pos[2]) < tc.place_tol_z
+                   and self.object_speed() < tc.place_max_speed)
+        if not grasped and not resting:
+            sub = np.zeros(3)
+        elif above_goal:
+            sub = self.goal_pos - pos
+        elif at_height:
+            sub = np.array([self.goal_pos[0], self.goal_pos[1], z_carry]) - pos
+        else:
+            sub = np.array([pos[0], pos[1], z_carry]) - pos
+        flags = np.array([d_reach < 0.01 and not grasped, grasped, at_height, above_goal, resting], dtype=np.float64)
+        return [("subgoal_rel", sub), ("stage_flags", flags)]
 
     def _get_obs(self):
         return np.concatenate([v for _, v in self._obs_parts()]).astype(np.float32)
@@ -969,6 +999,8 @@ class SysmicBotEnv(gym.Env):
             "velocity": -rw.velocity * float(np.sum(qv ** 2)),
             "fail": -rw.fail * float(failed),
         }
+        if placed and not rw.pay_holding_when_placed:
+            terms["reach"] = terms["grasp"] = terms["lift"] = 0.0
         return {
             "_reward": sum(terms.values()), "reward_terms": terms,
             "success": bool(success), "failed": failed, "grasped": bool(grasped), "lifted": bool(lift_h > 0.015),

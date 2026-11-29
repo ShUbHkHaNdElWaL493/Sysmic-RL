@@ -3,7 +3,11 @@
   1. (optional) load the BC-pretrained actor (actor only: critic and temperature start fresh)
   2. pre-fill the replay buffer with demo transitions (their rewards are stored in the demos)
   3. critic warm-up with the actor AND the entropy temperature frozen (a random critic must not reshape the BC actor)
-  4. online SAC
+  4. online SAC, optionally with a decaying BC term in the actor loss and a clipped critic target (training/sac_bc.py)
+
+Reward variants (--success-bonus, --no-hold-pay): a demo file whose recorded reward configuration differs from the run's
+(or is not recorded) has its rewards recomputed by replay (imitation.dataset.relabel_rewards), so the buffer and the
+online data agree. `python -m sysmic_rl.imitation.dataset --relabel <files>` does it once, in place.
 
   uv run python -m sysmic_rl.training.train_sac --demos data/demos.h5 --init runs/bc/bc_sac.zip --out runs/sac
 """
@@ -16,8 +20,10 @@ import torch as th
 from stable_baselines3 import SAC
 from stable_baselines3.common.callbacks import CheckpointCallback, EvalCallback
 
-from sysmic_rl.imitation.dataset import load_demos
+from sysmic_rl.imitation.dataset import load_demos, rewards_match
 from sysmic_rl.env import SysmicBotConfig
+from sysmic_rl.imitation.expert import CLOSE, RELEASE
+from sysmic_rl.training.sac_bc import q_bounds, relabel_rewards
 from sysmic_rl.training.common import build_sac, make_vec_env
 
 
@@ -78,6 +84,13 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--critic", default="masked_ln", choices=["masked_ln", "mlp"], help="critic network (see policies.py)")
     ap.add_argument("--target-entropy", default="auto", help='entropy target for an auto temperature (float or "auto")')
+    ap.add_argument("--success-bonus", type=float, default=None, help="RewardConfig.success (default 50)")
+    ap.add_argument("--no-hold-pay", action="store_true", help="no reach/grasp/lift reward once the object is placed")
+    ap.add_argument("--bc-weight", type=float, default=0.0, help="initial BC-term weight in the actor loss (0 = off)")
+    ap.add_argument("--bc-final", type=float, default=0.1, help="BC-term weight after --bc-decay steps")
+    ap.add_argument("--bc-decay", type=int, default=None, help="steps over which the BC weight decays (default steps/2)")
+    ap.add_argument("--grip-weight", type=float, default=1.0, help="BC-term weight of the gripper on close/release steps")
+    ap.add_argument("--no-q-clip", action="store_true", help="do not clip the critic target to the reward's bounds")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--scene-xml", default=None)
     a = ap.parse_args()
@@ -85,17 +98,44 @@ if __name__ == "__main__":
     cfg = SysmicBotConfig()
     if a.scene_xml:
         cfg.scene.scene_xml = a.scene_xml
+    if a.success_bonus is not None:
+        cfg.reward.success = a.success_bonus
+    if a.no_hold_pay:
+        cfg.reward.pay_holding_when_placed = False
     env, eval_env = make_vec_env(cfg, 0), make_vec_env(cfg, 10_000)
     ent = a.ent_coef if a.ent_coef.startswith("auto") else float(a.ent_coef)
     tgt = a.target_entropy if a.target_entropy == "auto" else float(a.target_entropy)
     model = build_sac(env, a.out, device=a.device, ent_coef=ent, target_entropy=tgt, buffer_size=a.buffer, lr=a.lr,
                       critic=a.critic)
+    if not a.no_q_clip:
+        model.q_clip = q_bounds(cfg.reward, model.gamma)
+        print(f"critic target clipped to [{model.q_clip[0]:.0f}, {model.q_clip[1]:.0f}]")
     if a.init:
         load_actor(model, a.init)
         print(f"actor initialised from {a.init}")
     if a.demos:
-        n = sum(prefill_buffer(model, load_demos(f, successful_only=False)[0]) for f in a.demos)
-        print(f"replay buffer pre-filled with {n} demo transitions")
+        replay_env, n, n_rel = None, 0, 0
+        for f in a.demos:
+            d = load_demos(f, successful_only=False)[0]
+            if not rewards_match(f, cfg.reward):                            # recorded under another reward
+                if replay_env is None:
+                    from sysmic_rl.env import SysmicBotEnv
+                    replay_env = SysmicBotEnv(cfg)
+                d["rewards"] = relabel_rewards(f, replay_env)
+                n_rel += 1
+            n += prefill_buffer(model, d)
+        print(f"replay buffer pre-filled with {n} demo transitions ({n_rel}/{len(a.demos)} files relabelled)")
+        if a.bc_weight > 0:
+            parts = [load_demos(f)[0] for f in a.demos]                     # successful episodes: the BC targets
+            obs = np.concatenate([p["obs"] for p in parts]); lab = np.concatenate([p["expert_actions"] for p in parts])
+            w = None
+            if a.grip_weight != 1.0:
+                ph = np.concatenate([p["phases"] for p in parts])
+                w = np.ones_like(lab)
+                w[np.ix_(np.isin(ph, [CLOSE, RELEASE]), [6, 12])] = a.grip_weight   # gripper column of each arm
+            model.set_bc(obs, lab, a.bc_weight, a.bc_final, a.bc_decay or a.steps // 2, w)
+            print(f"BC term: weight {a.bc_weight} -> {a.bc_final} over {a.bc_decay or a.steps // 2} steps, "
+                  f"{len(obs)} demo states, gripper weight {a.grip_weight}")
         if a.warmup:
             critic_warmup(model, a.warmup)
     cbs = [CheckpointCallback(100_000, a.out, name_prefix="sac"),

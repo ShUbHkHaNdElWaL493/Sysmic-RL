@@ -1,6 +1,6 @@
 """Collect demonstrations with the scripted expert, optionally DAgger-style.
 
-  uv run python -m sysmic_rl.imitation.collect --episodes 300 --noise 0.1 --out data/demos.h5
+  uv run python -m sysmic_rl.imitation.collect --episodes 50 --noise 0.7 --seed 71 --out data/demos_s71.h5   (0.5-0.7 works best)
   # DAgger round (policy drives with prob. 1-beta, expert labels every state):
   uv run python -m sysmic_rl.imitation.collect --episodes 100 --policy runs/bc/bc_sac.zip --beta 0.3 --out data/dagger1.h5
 """
@@ -25,7 +25,7 @@ def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0,
     keep_failures = (policy is not None) if keep_failures is None else keep_failures
     stats, per_obj = Counter(), Counter()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    with DemoWriter(out) as w:
+    with DemoWriter(out, reward_config=cfg.reward) as w:
         for ep in range(n_episodes):
             obs, info = env.reset(seed=seed * 100003 + ep)
             expert.reset()
@@ -45,7 +45,7 @@ def collect(n_episodes, out, cfg=None, noise=0.0, seed=0, policy=None, beta=1.0,
             stats["success" if ok else "fail"] += 1
             per_obj[(info["object"], ok)] += 1
             if ok or keep_failures:
-                w.write_episode(O, A, E, R, T, U, phases=P, success=ok, object=info["object"], arm=info["arm"])
+                w.write_episode(O, A, E, R, T, U, phases=P, reset_seed=seed * 100003 + ep, success=ok, object=info["object"], arm=info["arm"])
             if (ep + 1) % 10 == 0:
                 log(f"[{ep + 1}/{n_episodes}] expert success rate {stats['success'] / (ep + 1):.2f}")
     env.close()
