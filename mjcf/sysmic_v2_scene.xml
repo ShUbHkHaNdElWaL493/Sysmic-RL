@@ -1,44 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Sysmic V2 pick-and-place scene: robot + 4 utensils (plate, bowl, tumbler, ramekin) on a riser in the robot's shelf + a destination table.
+  Sysmic V2 pick-and-place scene: robot + a riser in the robot's shelf + a table in front of the robot.
 
-  This file is static. SysmicBotEnv.reset() randomises every pose at runtime without recompiling:
-    * utensils (free joints)   -> data.qpos        (the active one + a random subset of the others in a row along the
-                                                     shelf, shuffled order / spacing / yaw; the rest parked off-scene)
-    * table (static body)      -> model.body_pos / model.body_quat (x, y, yaw; the top height is fixed)
-    * goal marker (mocap)      -> data.mocap_pos
-  The poses below are only a valid default (what the viewer shows).
+  There is no object here: the single object of a task is built from a PCD file and added at runtime
+  (sysmic_rl.sim, through mujoco.MjSpec), on either the shelf riser or the table. The table may be re-posed at runtime
+  (model.body_pos / body_quat, x / y / yaw; the top height is fixed).
 -->
 <mujoco model="sysmic_v2_scene">
   <include file="sysmic_v2.xml"/>
 
-  <!-- multiccd: several contact points between convex shapes (e.g. a utensil's base cylinder on the riser / table box);
-       with the default single point the bases rock and sink a few mm. -->
+  <!-- multiccd: several contact points between convex shapes (an object's flat base on the riser / table box); with the
+       default single point flat bases rock and sink a few mm. -->
   <option>
     <flag multiccd="enable"/>
   </option>
 
-  <asset>
-    <!-- generated utensils: assets begin -->
-    <mesh name="utensil_plate" file="meshes/utensils/plate.obj"/>
-    <mesh name="utensil_bowl" file="meshes/utensils/bowl.obj"/>
-    <mesh name="utensil_tumbler" file="meshes/utensils/tumbler.obj"/>
-    <mesh name="utensil_ramekin" file="meshes/utensils/ramekin.obj"/>
-    <!-- generated utensils: assets end -->
-  </asset>
-
   <worldbody>
-    <!-- generated utensils: riser begin -->
-    <!-- Usable top of the shelf riser (static, does not move with the lift). Utensils spawn inside it. -->
+    <!-- Usable top of the shelf riser (static, does not move with the lift): objects placed on the robot's shelf go here. -->
     <site name="shelf" type="box" pos="0.175 0 0.725" size="0.0675 0.2275 0.001" rgba="0 1 0 0.3" group="4"/>
-    <!-- Shelf riser: a block standing in the robot's shelf (z = 0.496) up to z = 0.725 (generator option shelf-z), so the utensils sit inside the arms'
-         reach. It also is the utensils' collision surface: MuJoCo collides the base_link mesh as its convex hull,
-         which fills the shelf recess, so utensil<->base_link contacts are excluded below. -->
+    <!-- Shelf riser: a block standing in the robot's shelf (z = 0.496) up to z = 0.725, so objects sit inside the arms'
+         reach. It is the objects' collision surface: MuJoCo collides the base_link mesh as its convex hull, which fills
+         the shelf recess, so the runtime object must exclude base_link (done when it is added). -->
     <geom name="shelf_top" type="box" size="0.0675 0.2275 0.1185" pos="0.175 0 0.6065" rgba="0.35 0.35 0.4 1" friction="1 0.005 0.0001"/>
-    <!-- generated utensils: riser end -->
 
-    <!-- Destination table, in front of the robot. Body origin = centre of the top surface. The top height is
-         constant (SceneConfig.table_z must match); x/y/yaw are rewritten every reset. Legs are visual only. -->
+    <!-- Table, in front of the robot. Body origin = centre of the top surface (z = 0.85, fixed). Legs are visual only. -->
     <body name="table" pos="0.55 0 0.85">
       <geom name="table_top" type="box" size="0.25 0.25 0.02" pos="0 0 -0.02" rgba="0.6 0.45 0.3 1" friction="1 0.005 0.0001"/>
       <geom name="table_leg_fl" type="box" size="0.02 0.02 0.405" pos="0.22 0.22 -0.445" contype="0" conaffinity="0" rgba="0.4 0.3 0.2 1"/>
@@ -46,209 +31,9 @@
       <geom name="table_leg_rl" type="box" size="0.02 0.02 0.405" pos="-0.22 0.22 -0.445" contype="0" conaffinity="0" rgba="0.4 0.3 0.2 1"/>
       <geom name="table_leg_rr" type="box" size="0.02 0.02 0.405" pos="-0.22 -0.22 -0.445" contype="0" conaffinity="0" rgba="0.4 0.3 0.2 1"/>
     </body>
-
-    <!-- Goal marker (visual only): reset() moves it to 3 cm above the goal on the table. -->
-    <body name="goal" mocap="true" pos="0.55 0 0.88">
-      <geom name="goal_marker" type="sphere" size="0.012" rgba="1 0.1 0.1 0.6" contype="0" conaffinity="0" group="1"/>
-    </body>
-
-    <!-- Utensils. Origin = centre of the base bottom, +z up. Each has a smooth visual mesh (group 2, no collision,
-         meshes/utensils/*.obj) and invisible primitive collision geoms (group 3) that keep the real shape: MuJoCo would
-         collide a mesh as its convex hull, filling the hollow dishes.
-         The mass comes from the collision geoms. Generated (with OBJECT_SPECS in src/sysmic_rl/env/config.py) by
-         sysmic_rl.env.object_generator (its write option): edit the shapes there, not here. -->
-    <!-- generated utensils: bodies begin -->
-    <!-- plate: flat floor + conical rim at 55 deg, 11.2 cm, 2.2 cm high, 2.7 mm wall, 0.146 kg -->
-    <body name="obj_plate" pos="0.175 -0.1477 0.727" quat="1 0 0 0">
-      <freejoint name="obj_plate_joint"/>
-      <geom name="obj_plate_vis_plate" type="mesh" mesh="utensil_plate" contype="0" conaffinity="0" group="2" density="0" rgba="0.93 0.93 0.95 1"/>
-      <geom name="obj_plate_g0" type="cylinder" size="0.04060 0.00135 0.00000" pos="0.00000 0.00000 0.00135" quat="1.00000 0.00000 0.00000 0.00000" mass="0.08030" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g1" type="box" size="0.00135 0.00809 0.01096" pos="0.04712 0.00000 0.01167" quat="0.95372 0.00000 0.30071 0.00000" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g2" type="box" size="0.00135 0.00809 0.01096" pos="0.04552 0.01220 0.01167" quat="0.94556 -0.03925 0.29813 0.12449" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g3" type="box" size="0.00135 0.00809 0.01096" pos="0.04081 0.02356 0.01167" quat="0.92122 -0.07783 0.29046 0.24684" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g4" type="box" size="0.00135 0.00809 0.01096" pos="0.03332 0.03332 0.01167" quat="0.88112 -0.11508 0.27782 0.36497" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g5" type="box" size="0.00135 0.00809 0.01096" pos="0.02356 0.04081 0.01167" quat="0.82594 -0.15035 0.26042 0.47686" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g6" type="box" size="0.00135 0.00809 0.01096" pos="0.01220 0.04552 0.01167" quat="0.75663 -0.18306 0.23857 0.58059" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g7" type="box" size="0.00135 0.00809 0.01096" pos="0.00000 0.04712 0.01167" quat="0.67438 -0.21263 0.21263 0.67438" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g8" type="box" size="0.00135 0.00809 0.01096" pos="-0.01220 0.04552 0.01167" quat="0.58059 -0.23857 0.18306 0.75663" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g9" type="box" size="0.00135 0.00809 0.01096" pos="-0.02356 0.04081 0.01167" quat="0.47686 -0.26042 0.15035 0.82594" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g10" type="box" size="0.00135 0.00809 0.01096" pos="-0.03332 0.03332 0.01167" quat="0.36497 -0.27782 0.11508 0.88112" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g11" type="box" size="0.00135 0.00809 0.01096" pos="-0.04081 0.02356 0.01167" quat="0.24684 -0.29046 0.07783 0.92122" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g12" type="box" size="0.00135 0.00809 0.01096" pos="-0.04552 0.01220 0.01167" quat="0.12449 -0.29813 0.03925 0.94556" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g13" type="box" size="0.00135 0.00809 0.01096" pos="-0.04712 0.00000 0.01167" quat="0.00000 -0.30071 0.00000 0.95372" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g14" type="box" size="0.00135 0.00809 0.01096" pos="-0.04552 -0.01220 0.01167" quat="0.12449 0.29813 0.03925 -0.94556" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g15" type="box" size="0.00135 0.00809 0.01096" pos="-0.04081 -0.02356 0.01167" quat="0.24684 0.29046 0.07783 -0.92122" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g16" type="box" size="0.00135 0.00809 0.01096" pos="-0.03332 -0.03332 0.01167" quat="0.36497 0.27782 0.11508 -0.88112" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g17" type="box" size="0.00135 0.00809 0.01096" pos="-0.02356 -0.04081 0.01167" quat="0.47686 0.26042 0.15035 -0.82594" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g18" type="box" size="0.00135 0.00809 0.01096" pos="-0.01220 -0.04552 0.01167" quat="0.58059 0.23857 0.18306 -0.75663" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g19" type="box" size="0.00135 0.00809 0.01096" pos="-0.00000 -0.04712 0.01167" quat="0.67438 0.21263 0.21263 -0.67438" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g20" type="box" size="0.00135 0.00809 0.01096" pos="0.01220 -0.04552 0.01167" quat="0.75663 0.18306 0.23857 -0.58059" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g21" type="box" size="0.00135 0.00809 0.01096" pos="0.02356 -0.04081 0.01167" quat="0.82594 0.15035 0.26042 -0.47686" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g22" type="box" size="0.00135 0.00809 0.01096" pos="0.03332 -0.03332 0.01167" quat="0.88112 0.11508 0.27782 -0.36497" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g23" type="box" size="0.00135 0.00809 0.01096" pos="0.04081 -0.02356 0.01167" quat="0.92122 0.07783 0.29046 -0.24684" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_plate_g24" type="box" size="0.00135 0.00809 0.01096" pos="0.04552 -0.01220 0.01167" quat="0.94556 0.03925 0.29813 -0.12449" mass="0.00274" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-    </body>
-    <!-- bowl: straight vertical wall, 1.0 cm rounded edge at the floor, 9.0 cm x 4.5 cm, 2.7 mm wall, 0.111 kg -->
-    <body name="obj_bowl" pos="0.175 -0.0229 0.727" quat="1 0 0 0">
-      <freejoint name="obj_bowl_joint"/>
-      <geom name="obj_bowl_vis_bowl" type="mesh" mesh="utensil_bowl" contype="0" conaffinity="0" group="2" density="0" rgba="0.93 0.93 0.95 1"/>
-      <geom name="obj_bowl_g0" type="cylinder" size="0.03500 0.00135 0.00000" pos="0.00000 0.00000 0.00135" quat="1.00000 0.00000 0.00000 0.00000" mass="0.03901" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g1" type="box" size="0.00135 0.00623 0.00331" pos="0.03806 0.00000 0.00262" quat="0.83147 0.00000 0.55557 0.00000" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g2" type="box" size="0.00135 0.00623 0.00331" pos="0.03676 0.00985 0.00262" quat="0.82436 -0.07252 0.55082 0.10853" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g3" type="box" size="0.00135 0.00623 0.00331" pos="0.03296 0.01903 0.00262" quat="0.80314 -0.14379 0.53664 0.21520" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g4" type="box" size="0.00135 0.00623 0.00331" pos="0.02691 0.02691 0.00262" quat="0.76818 -0.21261 0.51328 0.31819" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g5" type="box" size="0.00135 0.00623 0.00331" pos="0.01903 0.03296 0.00262" quat="0.72007 -0.27779 0.48114 0.41573" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g6" type="box" size="0.00135 0.00623 0.00331" pos="0.00985 0.03676 0.00262" quat="0.65965 -0.33821 0.44076 0.50617" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g7" type="box" size="0.00135 0.00623 0.00331" pos="0.00000 0.03806 0.00262" quat="0.58794 -0.39285 0.39285 0.58794" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g8" type="box" size="0.00135 0.00623 0.00331" pos="-0.00985 0.03676 0.00262" quat="0.50617 -0.44076 0.33821 0.65965" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g9" type="box" size="0.00135 0.00623 0.00331" pos="-0.01903 0.03296 0.00262" quat="0.41573 -0.48114 0.27779 0.72007" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g10" type="box" size="0.00135 0.00623 0.00331" pos="-0.02691 0.02691 0.00262" quat="0.31819 -0.51328 0.21261 0.76818" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g11" type="box" size="0.00135 0.00623 0.00331" pos="-0.03296 0.01903 0.00262" quat="0.21520 -0.53664 0.14379 0.80314" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g12" type="box" size="0.00135 0.00623 0.00331" pos="-0.03676 0.00985 0.00262" quat="0.10853 -0.55082 0.07252 0.82436" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g13" type="box" size="0.00135 0.00623 0.00331" pos="-0.03806 0.00000 0.00262" quat="0.00000 -0.55557 0.00000 0.83147" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g14" type="box" size="0.00135 0.00623 0.00331" pos="-0.03676 -0.00985 0.00262" quat="0.10853 0.55082 0.07252 -0.82436" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g15" type="box" size="0.00135 0.00623 0.00331" pos="-0.03296 -0.01903 0.00262" quat="0.21520 0.53664 0.14379 -0.80314" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g16" type="box" size="0.00135 0.00623 0.00331" pos="-0.02691 -0.02691 0.00262" quat="0.31819 0.51328 0.21261 -0.76818" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g17" type="box" size="0.00135 0.00623 0.00331" pos="-0.01903 -0.03296 0.00262" quat="0.41573 0.48114 0.27779 -0.72007" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g18" type="box" size="0.00135 0.00623 0.00331" pos="-0.00985 -0.03676 0.00262" quat="0.50617 0.44076 0.33821 -0.65965" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g19" type="box" size="0.00135 0.00623 0.00331" pos="-0.00000 -0.03806 0.00262" quat="0.58794 0.39285 0.39285 -0.58794" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g20" type="box" size="0.00135 0.00623 0.00331" pos="0.00985 -0.03676 0.00262" quat="0.65965 0.33821 0.44076 -0.50617" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g21" type="box" size="0.00135 0.00623 0.00331" pos="0.01903 -0.03296 0.00262" quat="0.72007 0.27779 0.48114 -0.41573" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g22" type="box" size="0.00135 0.00623 0.00331" pos="0.02691 -0.02691 0.00262" quat="0.76818 0.21261 0.51328 -0.31819" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g23" type="box" size="0.00135 0.00623 0.00331" pos="0.03296 -0.01903 0.00262" quat="0.80314 0.14379 0.53664 -0.21520" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g24" type="box" size="0.00135 0.00623 0.00331" pos="0.03676 -0.00985 0.00262" quat="0.82436 0.07252 0.55082 -0.10853" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g25" type="box" size="0.00135 0.00661 0.00331" pos="0.04238 0.00000 0.00694" quat="0.98079 0.00000 0.19509 0.00000" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g26" type="box" size="0.00135 0.00661 0.00331" pos="0.04094 0.01097 0.00694" quat="0.97239 -0.02546 0.19342 0.12802" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g27" type="box" size="0.00135 0.00661 0.00331" pos="0.03670 0.02119 0.00694" quat="0.94737 -0.05049 0.18844 0.25385" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g28" type="box" size="0.00135 0.00661 0.00331" pos="0.02997 0.02997 0.00694" quat="0.90613 -0.07466 0.18024 0.37533" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g29" type="box" size="0.00135 0.00661 0.00331" pos="0.02119 0.03670 0.00694" quat="0.84938 -0.09755 0.16895 0.49039" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g30" type="box" size="0.00135 0.00661 0.00331" pos="0.01097 0.04094 0.00694" quat="0.77811 -0.11876 0.15478 0.59706" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g31" type="box" size="0.00135 0.00661 0.00331" pos="0.00000 0.04238 0.00694" quat="0.69352 -0.13795 0.13795 0.69352" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g32" type="box" size="0.00135 0.00661 0.00331" pos="-0.01097 0.04094 0.00694" quat="0.59706 -0.15478 0.11876 0.77811" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g33" type="box" size="0.00135 0.00661 0.00331" pos="-0.02119 0.03670 0.00694" quat="0.49039 -0.16895 0.09755 0.84938" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g34" type="box" size="0.00135 0.00661 0.00331" pos="-0.02997 0.02997 0.00694" quat="0.37533 -0.18024 0.07466 0.90613" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g35" type="box" size="0.00135 0.00661 0.00331" pos="-0.03670 0.02119 0.00694" quat="0.25385 -0.18844 0.05049 0.94737" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g36" type="box" size="0.00135 0.00661 0.00331" pos="-0.04094 0.01097 0.00694" quat="0.12802 -0.19342 0.02546 0.97239" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g37" type="box" size="0.00135 0.00661 0.00331" pos="-0.04238 0.00000 0.00694" quat="0.00000 -0.19509 0.00000 0.98079" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g38" type="box" size="0.00135 0.00661 0.00331" pos="-0.04094 -0.01097 0.00694" quat="0.12802 0.19342 0.02546 -0.97239" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g39" type="box" size="0.00135 0.00661 0.00331" pos="-0.03670 -0.02119 0.00694" quat="0.25385 0.18844 0.05049 -0.94737" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g40" type="box" size="0.00135 0.00661 0.00331" pos="-0.02997 -0.02997 0.00694" quat="0.37533 0.18024 0.07466 -0.90613" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g41" type="box" size="0.00135 0.00661 0.00331" pos="-0.02119 -0.03670 0.00694" quat="0.49039 0.16895 0.09755 -0.84938" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g42" type="box" size="0.00135 0.00661 0.00331" pos="-0.01097 -0.04094 0.00694" quat="0.59706 0.15478 0.11876 -0.77811" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g43" type="box" size="0.00135 0.00661 0.00331" pos="-0.00000 -0.04238 0.00694" quat="0.69352 0.13795 0.13795 -0.69352" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g44" type="box" size="0.00135 0.00661 0.00331" pos="0.01097 -0.04094 0.00694" quat="0.77811 0.11876 0.15478 -0.59706" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g45" type="box" size="0.00135 0.00661 0.00331" pos="0.02119 -0.03670 0.00694" quat="0.84938 0.09755 0.16895 -0.49039" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g46" type="box" size="0.00135 0.00661 0.00331" pos="0.02997 -0.02997 0.00694" quat="0.90613 0.07466 0.18024 -0.37533" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g47" type="box" size="0.00135 0.00661 0.00331" pos="0.03670 -0.02119 0.00694" quat="0.94737 0.05049 0.18844 -0.25385" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g48" type="box" size="0.00135 0.00661 0.00331" pos="0.04094 -0.01097 0.00694" quat="0.97239 0.02546 0.19342 -0.12802" mass="0.00043" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g49" type="box" size="0.00135 0.00661 0.01682" pos="0.04365 0.00000 0.02683" quat="1.00000 0.00000 0.00000 0.00000" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g50" type="box" size="0.00135 0.00661 0.01682" pos="0.04216 0.01130 0.02683" quat="0.99144 0.00000 0.00000 0.13053" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g51" type="box" size="0.00135 0.00661 0.01682" pos="0.03780 0.02182 0.02683" quat="0.96593 0.00000 0.00000 0.25882" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g52" type="box" size="0.00135 0.00661 0.01682" pos="0.03087 0.03087 0.02683" quat="0.92388 0.00000 0.00000 0.38268" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g53" type="box" size="0.00135 0.00661 0.01682" pos="0.02183 0.03780 0.02683" quat="0.86603 0.00000 0.00000 0.50000" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g54" type="box" size="0.00135 0.00661 0.01682" pos="0.01130 0.04216 0.02683" quat="0.79335 0.00000 0.00000 0.60876" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g55" type="box" size="0.00135 0.00661 0.01682" pos="0.00000 0.04365 0.02683" quat="0.70711 0.00000 0.00000 0.70711" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g56" type="box" size="0.00135 0.00661 0.01682" pos="-0.01130 0.04216 0.02683" quat="0.60876 0.00000 0.00000 0.79335" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g57" type="box" size="0.00135 0.00661 0.01682" pos="-0.02182 0.03780 0.02683" quat="0.50000 0.00000 0.00000 0.86603" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g58" type="box" size="0.00135 0.00661 0.01682" pos="-0.03087 0.03087 0.02683" quat="0.38268 0.00000 0.00000 0.92388" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g59" type="box" size="0.00135 0.00661 0.01682" pos="-0.03780 0.02182 0.02683" quat="0.25882 0.00000 0.00000 0.96593" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g60" type="box" size="0.00135 0.00661 0.01682" pos="-0.04216 0.01130 0.02683" quat="0.13053 0.00000 0.00000 0.99144" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g61" type="box" size="0.00135 0.00661 0.01682" pos="-0.04365 0.00000 0.02683" quat="0.00000 0.00000 0.00000 1.00000" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g62" type="box" size="0.00135 0.00661 0.01682" pos="-0.04216 -0.01130 0.02683" quat="0.13053 0.00000 0.00000 -0.99144" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g63" type="box" size="0.00135 0.00661 0.01682" pos="-0.03780 -0.02182 0.02683" quat="0.25882 0.00000 0.00000 -0.96593" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g64" type="box" size="0.00135 0.00661 0.01682" pos="-0.03087 -0.03087 0.02683" quat="0.38268 0.00000 0.00000 -0.92388" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g65" type="box" size="0.00135 0.00661 0.01682" pos="-0.02183 -0.03780 0.02683" quat="0.50000 0.00000 0.00000 -0.86603" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g66" type="box" size="0.00135 0.00661 0.01682" pos="-0.01130 -0.04216 0.02683" quat="0.60876 0.00000 0.00000 -0.79335" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g67" type="box" size="0.00135 0.00661 0.01682" pos="-0.00000 -0.04365 0.02683" quat="0.70711 0.00000 0.00000 -0.70711" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g68" type="box" size="0.00135 0.00661 0.01682" pos="0.01130 -0.04216 0.02683" quat="0.79335 0.00000 0.00000 -0.60876" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g69" type="box" size="0.00135 0.00661 0.01682" pos="0.02183 -0.03780 0.02683" quat="0.86603 0.00000 0.00000 -0.50000" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g70" type="box" size="0.00135 0.00661 0.01682" pos="0.03087 -0.03087 0.02683" quat="0.92388 0.00000 0.00000 -0.38268" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g71" type="box" size="0.00135 0.00661 0.01682" pos="0.03780 -0.02183 0.02683" quat="0.96593 0.00000 0.00000 -0.25882" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_bowl_g72" type="box" size="0.00135 0.00661 0.01682" pos="0.04216 -0.01130 0.02683" quat="0.99144 0.00000 0.00000 -0.13053" mass="0.00217" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-    </body>
-    <!-- tumbler: straight wall tapering 5.8 -> 6.6 cm, 9.5 cm tall, 2.5 mm wall, 6 mm base, 0.13 kg -->
-    <body name="obj_tumbler" pos="0.175 0.0789 0.727" quat="1 0 0 0">
-      <freejoint name="obj_tumbler_joint"/>
-      <geom name="obj_tumbler_vis_tumbler" type="mesh" mesh="utensil_tumbler" contype="0" conaffinity="0" group="2" density="0" rgba="0.75 0.85 1 0.45"/>
-      <geom name="obj_tumbler_g0" type="cylinder" size="0.02325 0.00300 0.00000" pos="0.00000 0.00000 0.00300" quat="1.00000 0.00000 0.00000 0.00000" mass="0.05200" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g1" type="box" size="0.00125 0.00577 0.04401" pos="0.02984 0.00000 0.04978" quat="0.99978 0.00000 0.02104 0.00000" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g2" type="box" size="0.00125 0.00577 0.04401" pos="0.02838 0.00922 0.04978" quat="0.98747 -0.00329 0.02078 0.15640" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g3" type="box" size="0.00125 0.00577 0.04401" pos="0.02414 0.01754 0.04978" quat="0.95085 -0.00650 0.02001 0.30895" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g4" type="box" size="0.00125 0.00577 0.04401" pos="0.01754 0.02414 0.04978" quat="0.89081 -0.00955 0.01875 0.45389" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g5" type="box" size="0.00125 0.00577 0.04401" pos="0.00922 0.02838 0.04978" quat="0.80884 -0.01237 0.01702 0.58766" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g6" type="box" size="0.00125 0.00577 0.04401" pos="0.00000 0.02984 0.04978" quat="0.70695 -0.01488 0.01488 0.70695" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g7" type="box" size="0.00125 0.00577 0.04401" pos="-0.00922 0.02838 0.04978" quat="0.58766 -0.01702 0.01237 0.80884" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g8" type="box" size="0.00125 0.00577 0.04401" pos="-0.01754 0.02414 0.04978" quat="0.45389 -0.01875 0.00955 0.89081" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g9" type="box" size="0.00125 0.00577 0.04401" pos="-0.02414 0.01754 0.04978" quat="0.30895 -0.02001 0.00650 0.95085" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g10" type="box" size="0.00125 0.00577 0.04401" pos="-0.02838 0.00922 0.04978" quat="0.15640 -0.02078 0.00329 0.98747" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g11" type="box" size="0.00125 0.00577 0.04401" pos="-0.02984 0.00000 0.04978" quat="0.00000 -0.02104 0.00000 0.99978" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g12" type="box" size="0.00125 0.00577 0.04401" pos="-0.02838 -0.00922 0.04978" quat="0.15640 0.02078 0.00329 -0.98747" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g13" type="box" size="0.00125 0.00577 0.04401" pos="-0.02414 -0.01754 0.04978" quat="0.30895 0.02001 0.00650 -0.95085" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g14" type="box" size="0.00125 0.00577 0.04401" pos="-0.01754 -0.02414 0.04978" quat="0.45389 0.01875 0.00955 -0.89081" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g15" type="box" size="0.00125 0.00577 0.04401" pos="-0.00922 -0.02838 0.04978" quat="0.58766 0.01702 0.01237 -0.80884" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g16" type="box" size="0.00125 0.00577 0.04401" pos="-0.00000 -0.02984 0.04978" quat="0.70695 0.01488 0.01488 -0.70695" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g17" type="box" size="0.00125 0.00577 0.04401" pos="0.00922 -0.02838 0.04978" quat="0.80884 0.01237 0.01702 -0.58766" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g18" type="box" size="0.00125 0.00577 0.04401" pos="0.01754 -0.02414 0.04978" quat="0.89081 0.00955 0.01875 -0.45389" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g19" type="box" size="0.00125 0.00577 0.04401" pos="0.02414 -0.01754 0.04978" quat="0.95085 0.00650 0.02001 -0.30895" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_tumbler_g20" type="box" size="0.00125 0.00577 0.04401" pos="0.02838 -0.00922 0.04978" quat="0.98747 0.00329 0.02078 -0.15640" mass="0.00390" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-    </body>
-    <!-- ramekin: terracotta, straight wall 6.2 -> 6.8 cm, 4 cm tall, 3.5 mm wall, 0.11 kg -->
-    <body name="obj_ramekin" pos="0.175 0.1697 0.727" quat="1 0 0 0">
-      <freejoint name="obj_ramekin_joint"/>
-      <geom name="obj_ramekin_vis_ramekin" type="mesh" mesh="utensil_ramekin" contype="0" conaffinity="0" group="2" density="0" rgba="0.78 0.42 0.28 1"/>
-      <geom name="obj_ramekin_g0" type="cylinder" size="0.02636 0.00200 0.00000" pos="0.00000 0.00000 0.00200" quat="1.00000 0.00000 0.00000 0.00000" mass="0.04400" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g1" type="box" size="0.00175 0.00539 0.00119" pos="0.02909 0.00000 0.00369" quat="0.97492 0.00000 0.22254 0.00000" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g2" type="box" size="0.00175 0.00539 0.00119" pos="0.02766 0.00899 0.00369" quat="0.96292 -0.03481 0.21980 0.15251" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g3" type="box" size="0.00175 0.00539 0.00119" pos="0.02353 0.01710 0.00369" quat="0.92721 -0.06877 0.21165 0.30127" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g4" type="box" size="0.00175 0.00539 0.00119" pos="0.01710 0.02353 0.00369" quat="0.86866 -0.10103 0.19829 0.44261" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g5" type="box" size="0.00175 0.00539 0.00119" pos="0.00899 0.02766 0.00369" quat="0.78873 -0.13081 0.18004 0.57305" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g6" type="box" size="0.00175 0.00539 0.00119" pos="0.00000 0.02909 0.00369" quat="0.68937 -0.15736 0.15736 0.68937" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g7" type="box" size="0.00175 0.00539 0.00119" pos="-0.00899 0.02766 0.00369" quat="0.57305 -0.18004 0.13081 0.78873" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g8" type="box" size="0.00175 0.00539 0.00119" pos="-0.01710 0.02353 0.00369" quat="0.44261 -0.19829 0.10103 0.86866" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g9" type="box" size="0.00175 0.00539 0.00119" pos="-0.02353 0.01710 0.00369" quat="0.30127 -0.21165 0.06877 0.92721" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g10" type="box" size="0.00175 0.00539 0.00119" pos="-0.02766 0.00899 0.00369" quat="0.15251 -0.21980 0.03481 0.96292" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g11" type="box" size="0.00175 0.00539 0.00119" pos="-0.02909 0.00000 0.00369" quat="0.00000 -0.22254 0.00000 0.97492" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g12" type="box" size="0.00175 0.00539 0.00119" pos="-0.02766 -0.00899 0.00369" quat="0.15251 0.21980 0.03481 -0.96292" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g13" type="box" size="0.00175 0.00539 0.00119" pos="-0.02353 -0.01710 0.00369" quat="0.30127 0.21165 0.06877 -0.92721" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g14" type="box" size="0.00175 0.00539 0.00119" pos="-0.01710 -0.02353 0.00369" quat="0.44261 0.19829 0.10103 -0.86866" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g15" type="box" size="0.00175 0.00539 0.00119" pos="-0.00899 -0.02766 0.00369" quat="0.57305 0.18004 0.13081 -0.78873" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g16" type="box" size="0.00175 0.00539 0.00119" pos="-0.00000 -0.02909 0.00369" quat="0.68937 0.15736 0.15736 -0.68937" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g17" type="box" size="0.00175 0.00539 0.00119" pos="0.00899 -0.02766 0.00369" quat="0.78873 0.13081 0.18004 -0.57305" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g18" type="box" size="0.00175 0.00539 0.00119" pos="0.01710 -0.02353 0.00369" quat="0.86866 0.10103 0.19829 -0.44261" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g19" type="box" size="0.00175 0.00539 0.00119" pos="0.02353 -0.01710 0.00369" quat="0.92721 0.06877 0.21165 -0.30127" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g20" type="box" size="0.00175 0.00539 0.00119" pos="0.02766 -0.00899 0.00369" quat="0.96292 0.03481 0.21980 -0.15251" mass="0.00022" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g21" type="box" size="0.00175 0.00585 0.01679" pos="0.03086 0.00000 0.02150" quat="0.99930 0.00000 0.03742 0.00000" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g22" type="box" size="0.00175 0.00585 0.01679" pos="0.02935 0.00954 0.02150" quat="0.98700 -0.00585 0.03696 0.15632" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g23" type="box" size="0.00175 0.00585 0.01679" pos="0.02496 0.01814 0.02150" quat="0.95039 -0.01156 0.03559 0.30880" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g24" type="box" size="0.00175 0.00585 0.01679" pos="0.01814 0.02496 0.02150" quat="0.89038 -0.01699 0.03334 0.45367" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g25" type="box" size="0.00175 0.00585 0.01679" pos="0.00954 0.02935 0.02150" quat="0.80845 -0.02200 0.03027 0.58737" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g26" type="box" size="0.00175 0.00585 0.01679" pos="0.00000 0.03086 0.02150" quat="0.70661 -0.02646 0.02646 0.70661" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g27" type="box" size="0.00175 0.00585 0.01679" pos="-0.00954 0.02935 0.02150" quat="0.58737 -0.03027 0.02200 0.80845" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g28" type="box" size="0.00175 0.00585 0.01679" pos="-0.01814 0.02496 0.02150" quat="0.45367 -0.03334 0.01699 0.89038" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g29" type="box" size="0.00175 0.00585 0.01679" pos="-0.02496 0.01814 0.02150" quat="0.30880 -0.03559 0.01156 0.95039" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g30" type="box" size="0.00175 0.00585 0.01679" pos="-0.02935 0.00954 0.02150" quat="0.15632 -0.03696 0.00585 0.98700" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g31" type="box" size="0.00175 0.00585 0.01679" pos="-0.03086 0.00000 0.02150" quat="0.00000 -0.03742 0.00000 0.99930" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g32" type="box" size="0.00175 0.00585 0.01679" pos="-0.02935 -0.00954 0.02150" quat="0.15632 0.03696 0.00585 -0.98700" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g33" type="box" size="0.00175 0.00585 0.01679" pos="-0.02496 -0.01814 0.02150" quat="0.30880 0.03559 0.01156 -0.95039" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g34" type="box" size="0.00175 0.00585 0.01679" pos="-0.01814 -0.02496 0.02150" quat="0.45367 0.03334 0.01699 -0.89038" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g35" type="box" size="0.00175 0.00585 0.01679" pos="-0.00954 -0.02935 0.02150" quat="0.58737 0.03027 0.02200 -0.80845" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g36" type="box" size="0.00175 0.00585 0.01679" pos="-0.00000 -0.03086 0.02150" quat="0.70661 0.02646 0.02646 -0.70661" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g37" type="box" size="0.00175 0.00585 0.01679" pos="0.00954 -0.02935 0.02150" quat="0.80845 0.02200 0.03027 -0.58737" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g38" type="box" size="0.00175 0.00585 0.01679" pos="0.01814 -0.02496 0.02150" quat="0.89038 0.01699 0.03334 -0.45367" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g39" type="box" size="0.00175 0.00585 0.01679" pos="0.02496 -0.01814 0.02150" quat="0.95039 0.01156 0.03559 -0.30880" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-      <geom name="obj_ramekin_g40" type="box" size="0.00175 0.00585 0.01679" pos="0.02935 -0.00954 0.02150" quat="0.98700 0.00585 0.03696 -0.15632" mass="0.00308" group="3" rgba="0.6 0.6 0.6 0.4" friction="1 0.005 0.0001" condim="4"/>
-    </body>
-    <!-- generated utensils: bodies end -->
   </worldbody>
 
-  <!-- base_link collides as its convex hull (see shelf_top); let the utensils ignore it. -->
   <contact>
-    <!-- generated utensils: excludes begin -->
-    <exclude body1="base_link" body2="obj_plate"/>
-    <exclude body1="base_link" body2="obj_bowl"/>
-    <exclude body1="base_link" body2="obj_tumbler"/>
-    <exclude body1="base_link" body2="obj_ramekin"/>
-    <!-- generated utensils: excludes end -->
     <!-- Robot self-collision artefacts: these links are two joints apart (MuJoCo only skips parent/child pairs) and
          their convex hulls overlap over much of the joint range although the real parts do not touch. -->
     <exclude body1="arm_left_wrist_link" body2="arm_left_jaw_link"/>

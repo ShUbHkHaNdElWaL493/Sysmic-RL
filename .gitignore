@@ -1,6 +1,8 @@
 .vscode
-*.pycdata/
-__pycache__
-log
-data
-runs
+__pycache__/
+*.pyc
+.venv/
+data/
+runs/
+log/
+assets/objects/cache/
